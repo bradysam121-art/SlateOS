@@ -55,3 +55,6 @@ devices/a5/tools/sgx/lib/pbtest
 
 # the device ./cascadia remembers (./cascadia device ...)
 /.cascadia-device
+
+# ---- Firmware decryption keys: local only (k94-extract-firmware.py reads them) ----
+devices/a5/keys/

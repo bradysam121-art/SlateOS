@@ -9,3 +9,4 @@
 /dev/uinput               0660   system     bluetooth
 /dev/zram0                0660   root       system
 /dev/iio:device*          0660   system     system
+/dev/video*               0660   system     camera

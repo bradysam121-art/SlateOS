@@ -1,6 +1,9 @@
 # The iPad 2's buttons (gpio-keys in dts/k93ap.dts).  The side switch is
 # SW_ROTATE_LOCK (0x0e) and needs no key.
-key 172   HOME          WAKE
-key 116   POWER         WAKE
+#
+# No WAKE flags: 8.1 has none (it took the whole file for a parse error, and
+# Generic.kl in its place).  Which keys wake the tablet is idc/gpio-keys.idc.
+key 172   HOME
+key 116   POWER
 key 115   VOLUME_UP
 key 114   VOLUME_DOWN

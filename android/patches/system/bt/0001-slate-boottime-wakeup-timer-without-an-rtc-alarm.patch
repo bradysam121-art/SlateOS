@@ -1,0 +1,20 @@
+diff --git a/osi/src/alarm.cc b/osi/src/alarm.cc
+--- a/osi/src/alarm.cc
++++ b/osi/src/alarm.cc
+@@ -330,7 +330,15 @@
+   if (!timer_create_internal(CLOCK_ID, &timer)) goto error;
+   timer_initialized = true;
+ 
+-  if (!timer_create_internal(CLOCK_ID_ALARM, &wakeup_timer)) goto error;
++  if (!timer_create_internal(CLOCK_ID_ALARM, &wakeup_timer)) {
++    // Slate OS: a kernel without an RTC alarm (the iPad 2's) has no
++    // CLOCK_BOOTTIME_ALARM.  The wake-up timer then does not wake a
++    // suspended device -- this one does not suspend -- but it still fires.
++    if (CLOCK_ID_ALARM == CLOCK_ID ||
++        !timer_create_internal(CLOCK_ID, &wakeup_timer))
++      goto error;
++    LOG_WARN(LOG_TAG, "%s: wake-up alarms on CLOCK_BOOTTIME", __func__);
++  }
+   wakeup_timer_initialized = true;
+ 
+   alarm_expired = semaphore_new(0);

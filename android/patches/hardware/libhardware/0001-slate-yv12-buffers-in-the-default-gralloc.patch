@@ -1,5 +1,5 @@
 diff --git a/modules/gralloc/gralloc.cpp b/modules/gralloc/gralloc.cpp
-index 07bbfba..27d842a 100644
+index 07bbfba..b1a360e 100644
 --- a/modules/gralloc/gralloc.cpp
 +++ b/modules/gralloc/gralloc.cpp
 @@ -59,6 +59,11 @@ extern int gralloc_lock(gralloc_module_t const* module,
@@ -22,7 +22,7 @@ index 07bbfba..27d842a 100644
      },
      .framebuffer = 0,
      .flags = 0,
-@@ -207,6 +213,26 @@ static int gralloc_alloc(alloc_device_t* dev,
+@@ -207,6 +213,31 @@ static int gralloc_alloc(alloc_device_t* dev,
      if (!pHandle || !pStride)
          return -EINVAL;
  
@@ -30,7 +30,12 @@ index 07bbfba..27d842a 100644
 +    // (stagefright's SoftwareRenderer); a "flexible" 4:2:0 buffer gets the
 +    // same layout.  Y at ALIGN(width, 16), then V, then U, each at
 +    // ALIGN(stride / 2, 16) -- the layout graphics.h defines.
-+    if (format == HAL_PIXEL_FORMAT_YV12 || format == HAL_PIXEL_FORMAT_YCbCr_420_888) {
++    // A camera's "implementation defined" buffers (preview, recording) get
++    // it too: hwcomposer.k93 shows YV12 and the video encoder takes it.
++    const bool camera_yuv = format == HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED &&
++                            (usage & GRALLOC_USAGE_HW_CAMERA_WRITE);
++    if (format == HAL_PIXEL_FORMAT_YV12 || format == HAL_PIXEL_FORMAT_YCbCr_420_888 ||
++        camera_yuv) {
 +        if (usage & GRALLOC_USAGE_HW_FB) return -EINVAL;
 +        const size_t ystride = align(width, 16);
 +        const size_t cstride = align(ystride / 2, 16);
@@ -49,7 +54,17 @@ index 07bbfba..27d842a 100644
      int bytesPerPixel = 0;
      switch (format) {
          case HAL_PIXEL_FORMAT_RGBA_FP16:
-@@ -245,6 +271,13 @@ static int gralloc_alloc(alloc_device_t* dev,
+@@ -224,6 +255,9 @@ static int gralloc_alloc(alloc_device_t* dev,
+         case HAL_PIXEL_FORMAT_RAW16:
+             bytesPerPixel = 2;
+             break;
++        case HAL_PIXEL_FORMAT_BLOB:  // Slate: a camera's JPEGs, width bytes
++            bytesPerPixel = 1;
++            break;
+         default:
+             return -EINVAL;
+     }
+@@ -245,6 +279,13 @@ static int gralloc_alloc(alloc_device_t* dev,
          return err;
      }
  

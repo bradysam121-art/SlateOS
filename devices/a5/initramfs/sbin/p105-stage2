@@ -110,6 +110,7 @@ esac
 # And which iPad: one image boots both.
 case "$(cascadia-board 2>/dev/null)" in
     k93) model="iPad 2 Wi-Fi (K93AP / S5L8940X)" ;;
+    k94) model="iPad 2 GSM (K94AP / S5L8942X)" ;;
     *)   model="iPad mini 1st gen (P105AP / S5L8942X)" ;;
 esac
 if grep -q -e @ROOT@ -e @MODEL@ /etc/motd 2>/dev/null; then
@@ -272,20 +273,23 @@ splash 35 touch
 # which ./cascadia a5 firmware takes out of the IPSW, and a calibration: the
 # default one in initramfs/, or this iPad's own from ./cascadia a5 mtcal.
 BOARD=$(cascadia-board 2>/dev/null || echo unknown)
-if [ "$BOARD" = k93 ]; then
+if [ "$BOARD" = k93 ] || [ "$BOARD" = k94 ]; then
     # The iPad 2's digitizer: plain Z2 (Z2F13,2), iOS 8.4.1's own bootload
     # for it (MTSPIBootloader_Z2): enable_download held through it and let
     # go at EXECUTE, the panel's calibration to 0x1000c000, the Z2
     # calibration sequence with the K94 personality's fll-mval, EXECUTE at
     # 0x10001800, ATTN on GPIO 21 (tools/z2-boot.c says why).  The 32 kHz
     # clock is PMU GPIO0 = 0x51 (dts: touch_clk).
+    # K93 and K94 use identical z2-boot flags; only the firmware file differs.
+    BNAME=$(echo "$BOARD" | tr a-z A-Z)
+    MTPROPS="/lib/firmware/$BNAME.mtprops"
     if [ -x /sbin/z2-boot ] && [ -c /dev/hx-touch ] && [ -s /lib/firmware/mtcal.bin ] \
-       && [ -s /lib/firmware/K93.mtprops ]; then
+       && [ -s "$MTPROPS" ]; then
         setsid /sbin/z2-boot -Z -F 0x18da -E 0x10001800 -d -a 21 -C 0x1000c000 -b 9f0b0b02 \
-            -c /lib/firmware/mtcal.bin /lib/firmware/K93.mtprops >/tmp/z2boot.log 2>&1 </dev/null &
-        msg "K93: touch -- z2-boot started (/tmp/z2boot.log)"
+            -c /lib/firmware/mtcal.bin "$MTPROPS" >/tmp/z2boot.log 2>&1 </dev/null &
+        msg "$BNAME: touch -- z2-boot started (/tmp/z2boot.log)"
     else
-        msg "K93: touch -- not started (no /dev/hx-touch, K93.mtprops or mtcal.bin)"
+        msg "$BNAME: touch -- not started (no /dev/hx-touch, $MTPROPS or mtcal.bin)"
     fi
 elif [ -x /sbin/z2-boot ] && [ -s /lib/firmware/mtcal.bin ] && [ -s /lib/firmware/P105.mtprops ]; then
     setsid /sbin/z2-boot -c /lib/firmware/mtcal.bin >/tmp/z2boot.log 2>&1 </dev/null &
@@ -350,7 +354,7 @@ if [ $ANDROID = 1 ]; then
 elif [ -e /etc/wifi/auto ] && [ -x /usr/bin/wifi ]; then
     setsid /usr/bin/wifi up >/tmp/wifi.log 2>&1 </dev/null &
     msg "P105: Wi-Fi -- joining the remembered networks (/tmp/wifi.log)"
-elif [ -x /usr/bin/wifi ] && [ "$BOARD" != k93 ]; then
+elif [ -x /usr/bin/wifi ] && [ "$BOARD" != k93 ] && [ "$BOARD" != k94 ]; then
     # not joining anything, but the chip has to come up all the same: it now
     # and then needs a power cycle, which `wifi chip` gives it.  The iPad
     # mini's HSIC chip only: on the iPad 2 the MMC core and brcmfmac bring the
@@ -362,7 +366,7 @@ fi
 # -------------------------------------------------------------- USB host ---
 # /etc/usb-host/auto: the Lightning port is the host from the boot on, the
 # console and network over the cable given up for it.  `usb-host off` gives them back until the next boot.
-if [ -e /etc/usb-host/auto ] && [ -x /usr/bin/usb-host ] && [ "$BOARD" != k93 ]; then
+if [ -e /etc/usb-host/auto ] && [ -x /usr/bin/usb-host ] && [ "$BOARD" != k93 ] && [ "$BOARD" != k94 ]; then
     setsid /usr/bin/usb-host on >/tmp/usb-host.log 2>&1 </dev/null &
     msg "P105: USB -- the port is the host (/etc/usb-host/auto, /tmp/usb-host.log)"
 fi
@@ -457,6 +461,13 @@ p105_down() {
     B=/bin/busybox
     [ -x "$RESCUE/busybox" ] && B="$RESCUE/busybox"
     msg "P105: $1"
+    # Android first, the way `slate-android stop` does it: /data written out
+    # and unmounted while the storage under it still answers -- a block
+    # device served by a process (the K94's area, k94area) is gone after the
+    # TERM below, and the sync after the KILL would find nobody to write to.
+    # Before the shutdown screen: stop gives the console back.  Bounded, so
+    # the K93/K94 watchdog's 20 s still has room for the rest.
+    [ -x /usr/local/bin/slate-android ] && timeout 12 /usr/local/bin/slate-android stop >/dev/null 2>&1
     # Slate OS's shutdown screen: it outlives the TERM below (the UI and
     # its session see /run/slate-shutdown and leave the screen alone) and
     # goes with the KILL
@@ -477,7 +488,7 @@ trap 'p105_down "powering off" poweroff' USR2
 # The iPad 2 restarts through the watchdog's bite (apple_wdt_clkevt.c), back
 # into iOS by itself -- from where kDFU starts Linux again.  The mini keeps
 # powering off until that has been seen on one.
-if [ "$(cascadia-board 2>/dev/null)" = k93 ]; then
+if [ "$(cascadia-board 2>/dev/null)" = k93 ] || [ "$(cascadia-board 2>/dev/null)" = k94 ]; then
     # The watchdog armed 20 s ahead before anything is stopped: if the way
     # down hangs -- a process that will not die, a sync that does not
     # return, a driver's shutdown -- the bite still takes the iPad back to

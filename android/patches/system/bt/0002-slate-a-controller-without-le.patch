@@ -1,0 +1,152 @@
+diff --git a/device/src/controller.cc b/device/src/controller.cc
+--- a/device/src/controller.cc
++++ b/device/src/controller.cc
+@@ -71,6 +71,9 @@
+ static uint8_t number_of_local_supported_codecs = 0;
+ 
+ static bool readable;
++// Slate OS: the iPad 2's BCM4329 is Bluetooth 2.1 + EDR, without LE.  8.1's
++// stack asks for LE features whatever the controller; the getters below
++// answer "none" (false, 0) for one without LE instead of aborting.
+ static bool ble_supported;
+ static bool simple_pairing_supported;
+ static bool secure_connections_supported;
+@@ -311,13 +314,13 @@
+ 
+ static const bt_device_features_t* get_features_ble(void) {
+   CHECK(readable);
+-  CHECK(ble_supported);
++  // Slate: a controller without LE has the zeroed tables
+   return &features_ble;
+ }
+ 
+ static const uint8_t* get_ble_supported_states(void) {
+   CHECK(readable);
+-  CHECK(ble_supported);
++  // Slate: a controller without LE has the zeroed tables
+   return ble_supported_states;
+ }
+ 
+@@ -378,50 +381,50 @@
+ 
+ static bool supports_ble_privacy(void) {
+   CHECK(readable);
+-  CHECK(ble_supported);
++  if (!ble_supported) return {};  // Slate: no LE
+   return HCI_LE_ENHANCED_PRIVACY_SUPPORTED(features_ble.as_array);
+ }
+ 
+ static bool supports_ble_set_privacy_mode() {
+   CHECK(readable);
+-  CHECK(ble_supported);
++  if (!ble_supported) return {};  // Slate: no LE
+   return HCI_LE_ENHANCED_PRIVACY_SUPPORTED(features_ble.as_array) &&
+          HCI_LE_SET_PRIVACY_MODE_SUPPORTED(supported_commands);
+ }
+ 
+ static bool supports_ble_packet_extension(void) {
+   CHECK(readable);
+-  CHECK(ble_supported);
++  if (!ble_supported) return {};  // Slate: no LE
+   return HCI_LE_DATA_LEN_EXT_SUPPORTED(features_ble.as_array);
+ }
+ 
+ static bool supports_ble_connection_parameters_request(void) {
+   CHECK(readable);
+-  CHECK(ble_supported);
++  if (!ble_supported) return {};  // Slate: no LE
+   return HCI_LE_CONN_PARAM_REQ_SUPPORTED(features_ble.as_array);
+ }
+ 
+ static bool supports_ble_2m_phy(void) {
+   CHECK(readable);
+-  CHECK(ble_supported);
++  if (!ble_supported) return {};  // Slate: no LE
+   return HCI_LE_2M_PHY_SUPPORTED(features_ble.as_array);
+ }
+ 
+ static bool supports_ble_coded_phy(void) {
+   CHECK(readable);
+-  CHECK(ble_supported);
++  if (!ble_supported) return {};  // Slate: no LE
+   return HCI_LE_CODED_PHY_SUPPORTED(features_ble.as_array);
+ }
+ 
+ static bool supports_ble_extended_advertising(void) {
+   CHECK(readable);
+-  CHECK(ble_supported);
++  if (!ble_supported) return {};  // Slate: no LE
+   return HCI_LE_EXTENDED_ADVERTISING_SUPPORTED(features_ble.as_array);
+ }
+ 
+ static bool supports_ble_periodic_advertising(void) {
+   CHECK(readable);
+-  CHECK(ble_supported);
++  if (!ble_supported) return {};  // Slate: no LE
+   return HCI_LE_PERIODIC_ADVERTISING_SUPPORTED(features_ble.as_array);
+ }
+ 
+@@ -432,7 +435,7 @@
+ 
+ static uint16_t get_acl_data_size_ble(void) {
+   CHECK(readable);
+-  CHECK(ble_supported);
++  if (!ble_supported) return {};  // Slate: no LE
+   return acl_data_size_ble;
+ }
+ 
+@@ -448,19 +451,19 @@
+ 
+ static uint16_t get_ble_suggested_default_data_length(void) {
+   CHECK(readable);
+-  CHECK(ble_supported);
++  if (!ble_supported) return {};  // Slate: no LE
+   return ble_suggested_default_data_length;
+ }
+ 
+ static uint16_t get_ble_maxium_advertising_data_length(void) {
+   CHECK(readable);
+-  CHECK(ble_supported);
++  if (!ble_supported) return {};  // Slate: no LE
+   return ble_maxium_advertising_data_length;
+ }
+ 
+ static uint8_t get_ble_number_of_supported_advertising_sets(void) {
+   CHECK(readable);
+-  CHECK(ble_supported);
++  if (!ble_supported) return {};  // Slate: no LE
+   return ble_number_of_supported_advertising_sets;
+ }
+ 
+@@ -471,19 +474,19 @@
+ 
+ static uint8_t get_acl_buffer_count_ble(void) {
+   CHECK(readable);
+-  CHECK(ble_supported);
++  if (!ble_supported) return {};  // Slate: no LE
+   return acl_buffer_count_ble;
+ }
+ 
+ static uint8_t get_ble_white_list_size(void) {
+   CHECK(readable);
+-  CHECK(ble_supported);
++  if (!ble_supported) return {};  // Slate: no LE
+   return ble_white_list_size;
+ }
+ 
+ static uint8_t get_ble_resolving_list_max_size(void) {
+   CHECK(readable);
+-  CHECK(ble_supported);
++  if (!ble_supported) return {};  // Slate: no LE
+   return ble_resolving_list_max_size;
+ }
+ 
+@@ -493,7 +496,7 @@
+   if (resolving_list_max_size != 0) {
+     CHECK(readable);
+   }
+-  CHECK(ble_supported);
++  if (!ble_supported) return;  // Slate: no LE
+   ble_resolving_list_max_size = resolving_list_max_size;
+ }
+ 

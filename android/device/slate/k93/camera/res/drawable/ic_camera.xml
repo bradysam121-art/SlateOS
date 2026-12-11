@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A camera body and lens, on a dark disc. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <path android:fillColor="#FF37474F"
+        android:pathData="M24,2a22,22 0 1,0 0.001,0z" />
+    <path android:fillColor="#FFECEFF1"
+        android:pathData="M12,16h6l2,-3h8l2,3h6a2,2 0 0,1 2,2v14a2,2 0 0,1 -2,2h-24a2,2 0 0,1 -2,-2v-14a2,2 0 0,1 2,-2z" />
+    <path android:fillColor="#FF37474F"
+        android:pathData="M24,18a7,7 0 1,0 0.001,0z" />
+    <path android:fillColor="#FF90CAF9"
+        android:pathData="M24,21a4,4 0 1,0 0.001,0z" />
+</vector>

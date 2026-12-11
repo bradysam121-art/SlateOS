@@ -36,17 +36,20 @@ on boot
     chown system system /sys/class/backlight/apple-pmu-wled/brightness
     chmod 0664 /sys/class/backlight/apple-pmu-wled/brightness
     setprop net.dns1 1.1.1.1
+    # Bluetooth's radio switch, for the btlinux HAL (user bluetooth), which
+    # turns it on before it takes hci0.  rfkill0 is the BCM4329's Bluetooth
+    # (hci_bcm registers before brcmfmac's wlan); the HAL looks it up by type.
+    chown bluetooth bluetooth /sys/class/rfkill/rfkill0/state
+    chmod 0660 /sys/class/rfkill/rfkill0/state
 
 # adb only on the development link, never on Wi-Fi (slate-adb-fence.sh says
 # why).  After netd, which empties filter/INPUT when it starts.
 on property:sys.boot_completed=1
     exec u:r:su:s0 root root -- /system/bin/sh /system/bin/slate-adb-fence.sh
-    # Daemons with nothing to do on this tablet (2026-12-04).  The camera
-    # service is switched off in the framework (config.disable_cameraservice:
-    # no camera HAL here), so nothing asks for the native one; the CAS HAL is
+    # Daemons with nothing to do on this tablet (2026-12-04): the CAS HAL is
     # for scrambled television; storaged only keeps I/O statistics.  `stop`
-    # keeps them stopped until someone starts them by name.
-    stop cameraserver
+    # keeps them stopped until someone starts them by name.  (The camera
+    # service ran out of this list on 2026-12-07: the cameras work now.)
     stop cas-hal-1-0
     stop storaged
 
@@ -58,3 +61,12 @@ service wpa_supplicant /vendor/bin/hw/wpa_supplicant \
     class main
     disabled
     oneshot
+
+# Bluetooth's HAL (system/bt/vendor_libs/linux).  Its own rc names the
+# service "btlinux-1.0", which 8.1's init refuses (no '.' in a service name)
+# and so never starts; this is the same service under a name it takes.
+service bt-hal-1-0 /vendor/bin/hw/android.hardware.bluetooth@1.0-service.btlinux
+    class hal
+    user bluetooth
+    group bluetooth net_admin net_bt_admin
+    capabilities NET_ADMIN

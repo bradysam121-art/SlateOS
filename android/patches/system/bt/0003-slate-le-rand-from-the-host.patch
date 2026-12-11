@@ -1,0 +1,30 @@
+diff --git a/stack/hcic/hciblecmds.cc b/stack/hcic/hciblecmds.cc
+--- a/stack/hcic/hciblecmds.cc
++++ b/stack/hcic/hciblecmds.cc
+@@ -31,6 +31,7 @@
+ 
+ #include <base/bind.h>
+ #include <stddef.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ void btsnd_hcic_ble_set_local_used_feat(uint8_t feat_set[8]) {
+@@ -396,8 +397,16 @@
+                             base::Bind(
+                                 [](base::Callback<void(BT_OCTET8)> cb,
+                                    uint8_t* param, uint16_t param_len) {
+-                                  CHECK(param[0] == 0)
+-                                      << "LE Rand return status must be zero";
++                                  // Slate OS: a controller without LE
++                                  // (the iPad 2's BCM4329) refuses the
++                                  // command; the host's random numbers
++                                  // do instead of aborting.
++                                  if (param[0] != 0) {
++                                    BT_OCTET8 rand;
++                                    arc4random_buf(rand, sizeof(rand));
++                                    cb.Run(rand);
++                                    return;
++                                  }
+                                   cb.Run(param + 1 /* skip status */);
+                                 },
+                                 std::move(cb)));

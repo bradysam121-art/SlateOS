@@ -95,7 +95,16 @@ in_container() {
         dock rm -f slate-aosp-build >/dev/null 2>&1 || true
         mode=(-d --name slate-aosp-build); tty=()
     fi
-    dock run "${mode[@]}" ${tty[@]+"${tty[@]}"} --user "$(id -u):$(id -g)" \
+    # DOCKER_CPUS= / DOCKER_MEMORY= (/ DOCKER_SWAP=, memory and swap
+    # together): hard limits, for a build beside something that needs the
+    # machine (a game).  `nice` on docker would not reach the container.
+    local limits=()
+    [ -n "${DOCKER_CPUS:-}" ] && limits+=(--cpus "$DOCKER_CPUS")
+    [ -n "${DOCKER_MEMORY:-}" ] && limits+=(--memory "$DOCKER_MEMORY" \
+        --memory-swap "${DOCKER_SWAP:-$DOCKER_MEMORY}")
+    [ -n "${DOCKER_CPUS:-}${DOCKER_MEMORY:-}" ] && limits+=(--blkio-weight 10)
+    dock run "${mode[@]}" ${tty[@]+"${tty[@]}"} ${limits[@]+"${limits[@]}"} \
+        --user "$(id -u):$(id -g)" \
         -v "$AOSP":/aosp -v "$CCACHE":/ccache -w /aosp \
         -e USE_CCACHE=1 -e CCACHE_DIR=/ccache -e JOBS="$JOBS" -e LUNCH="$LUNCH" \
         -e JACK_SERVER_VM_ARGUMENTS="-Dfile.encoding=UTF-8 -XX:+TieredCompilation -Xmx4g" \

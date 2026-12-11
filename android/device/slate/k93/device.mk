@@ -126,6 +126,29 @@ PRODUCT_PACKAGES += \
     tinyplay tinycap tinymix tinypcminfo \
     libtinyalsa
 
+# ---- cameras: the H4 ISP's two, through V4L2 -----------------------------
+# camera.v4l2 is AOSP's V4L2 HAL with Slate's patch (hardware/libhardware
+# 0003): the ISP streams YUYV and the HAL makes every format from it --
+# 4:2:2 JPEGs at quality 95, YV12 for the preview and the video encoder.
+# ro.hardware.camera=v4l2 picks it.  SlateCamera is the app (camera/): a
+# SurfaceView preview, because applications here draw in software and a
+# TextureView needs GL.
+PRODUCT_PACKAGES += \
+    camera.v4l2 \
+    android.hardware.camera.provider@2.4-impl \
+    android.hardware.camera.provider@2.4-service \
+    SlateCamera
+
+# ---- Bluetooth: the BCM4329's HCI, as Linux brought it up ----------------
+# The kernel's hci_bcm has loaded the patch RAM already; the btlinux HAL
+# (system/bt/vendor_libs/linux) takes hci0 over with an HCI user channel,
+# so nothing here knows the chip.  Not with BlueZ on the Linux side running
+# at the same time: one or the other has the controller.
+PRODUCT_PACKAGES += \
+    Bluetooth \
+    bluetooth.default \
+    android.hardware.bluetooth@1.0-service.btlinux
+
 # ---- Wi-Fi: brcmfmac through nl80211 ----------------------------------
 PRODUCT_PACKAGES += \
     android.hardware.wifi@1.0-service \
@@ -144,11 +167,15 @@ PRODUCT_PROPERTY_OVERRIDES += \
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/init.k93.rc:root/init.k93.rc \
     $(LOCAL_PATH)/ueventd.k93.rc:root/ueventd.k93.rc \
+    $(LOCAL_PATH)/init.k93.rc:root/init.k94.rc \
+    $(LOCAL_PATH)/ueventd.k93.rc:root/ueventd.k94.rc \
     $(LOCAL_PATH)/fstab.k93:root/fstab.k93 \
     $(LOCAL_PATH)/slate-adb-fence.sh:system/bin/slate-adb-fence.sh \
     $(LOCAL_PATH)/idc/Vendor_05ac_Product_0001.idc:system/usr/idc/Vendor_05ac_Product_0001.idc \
     $(LOCAL_PATH)/keylayout/gpio-keys.kl:system/usr/keylayout/gpio-keys.kl \
-    frameworks/av/services/audiopolicy/config/audio_policy_configuration_generic.xml:system/vendor/etc/audio_policy_configuration.xml \
+    $(LOCAL_PATH)/idc/gpio-keys.idc:system/usr/idc/gpio-keys.idc \
+    $(LOCAL_PATH)/audio/audio_policy_configuration.xml:system/vendor/etc/audio_policy_configuration.xml \
+    frameworks/av/services/audiopolicy/config/a2dp_audio_policy_configuration.xml:system/vendor/etc/a2dp_audio_policy_configuration.xml \
     frameworks/av/services/audiopolicy/config/primary_audio_policy_configuration.xml:system/vendor/etc/primary_audio_policy_configuration.xml \
     frameworks/av/services/audiopolicy/config/r_submix_audio_policy_configuration.xml:system/vendor/etc/r_submix_audio_policy_configuration.xml \
     frameworks/av/services/audiopolicy/config/usb_audio_policy_configuration.xml:system/vendor/etc/usb_audio_policy_configuration.xml \
@@ -161,7 +188,11 @@ PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.wifi.xml:system/etc/permissions/android.hardware.wifi.xml \
     frameworks/native/data/etc/android.hardware.touchscreen.multitouch.jazzhand.xml:system/etc/permissions/android.hardware.touchscreen.multitouch.jazzhand.xml \
     frameworks/native/data/etc/android.software.app_widgets.xml:system/etc/permissions/android.software.app_widgets.xml \
-    frameworks/native/data/etc/android.hardware.ethernet.xml:system/etc/permissions/android.hardware.ethernet.xml
+    frameworks/native/data/etc/android.hardware.ethernet.xml:system/etc/permissions/android.hardware.ethernet.xml \
+    frameworks/native/data/etc/android.hardware.camera.xml:system/etc/permissions/android.hardware.camera.xml \
+    frameworks/native/data/etc/android.hardware.camera.front.xml:system/etc/permissions/android.hardware.camera.front.xml \
+    frameworks/native/data/etc/android.hardware.bluetooth.xml:system/etc/permissions/android.hardware.bluetooth.xml \
+    frameworks/native/data/etc/android.hardware.bluetooth_le.xml:system/etc/permissions/android.hardware.bluetooth_le.xml
 
 # ---- graphics: the GPU, for applications that draw with OpenGL ES -------
 # Mesa with this port's driver for the PowerVR SGX543MP2, built for Android
@@ -207,7 +238,6 @@ PRODUCT_PROPERTY_OVERRIDES += \
     ro.config.avoid_gfx_accel=true \
     ro.radio.noril=true \
     ro.carrier=wifi-only \
-    config.disable_cameraservice=true \
     config.disable_rtt=true \
     config.disable_consumerir=true \
     ro.config.nocheckin=1 \
@@ -216,7 +246,10 @@ PRODUCT_PROPERTY_OVERRIDES += \
     debug.sf.nobootanimation=0 \
     ro.sys.sdcardfs=false \
     persist.sys.sdcardfs=force_off \
-    ro.build.slate.edition=android
+    ro.build.slate.edition=android \
+    ro.hardware.camera=v4l2 \
+    ro.slate.camera.orientation.back=0 \
+    ro.slate.camera.orientation.front=0
 
 # every process starts with Dalvik's small-device defaults
 # ART's debug build (libartd.so, dex2oatd and the rest, 9 MB): nothing on

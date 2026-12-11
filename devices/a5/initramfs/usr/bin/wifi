@@ -50,7 +50,7 @@ EHCI_DRV=/sys/bus/platform/drivers/ehci-platform
 # runs its power sequence (REG_ON, PMU GPIO 3) and the card's enumeration.
 SDIO_DEV=/sys/bus/platform/devices/30000000.sdio
 chip_cycle() {
-    if [ "$BOARD" = k93 ]; then
+    if [ "$BOARD" = k93 ] || [ "$BOARD" = k94 ]; then
         [ -e $SDIO_DEV ] || die "no SDIO host (30000000.sdio) in this device tree"
         drv=$(readlink -f $SDIO_DEV/driver 2>/dev/null)
         [ -n "$drv" ] || drv=/sys/bus/platform/drivers/sdhci-apple-s5l

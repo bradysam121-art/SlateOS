@@ -185,7 +185,7 @@ p105_refresh_root() {
     for f in /sbin/z2-boot /sbin/p105-keys /lib/firmware/P105.mtprops /lib/firmware/mtcal.bin /bin/busybox.static /usr/bin/wifi \
              /usr/bin/bluetooth /usr/bin/cascadia-board /usr/bin/usb-host /lib/firmware/brcm/BCM4334B0.hcd \
              /lib/firmware/brcm/brcmfmac4334.bin /sbin/nandctl /sbin/iosnand /usr/bin/ios \
-             /lib/firmware/K93.mtprops /lib/firmware/brcm/brcmfmac4329-sdio.bin \
+             /lib/firmware/K93.mtprops /lib/firmware/K94.mtprops /lib/firmware/brcm/brcmfmac4329-sdio.bin \
              /lib/firmware/brcm/brcmfmac4329-sdio.txt /lib/firmware/brcm/BCM4329C0.hcd \
              /lib/firmware/apple/sgx543.fw $p105_motd /etc/asound.conf \
              /lib/firmware/apple/h4isp-firmware.bin /lib/firmware/apple/h4isp-setfile-*.bin; do

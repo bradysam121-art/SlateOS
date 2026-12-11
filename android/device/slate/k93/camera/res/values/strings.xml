@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Camera</string>
+    <string name="shutter">Take photo</string>
+    <string name="switch_camera">Switch camera</string>
+    <string name="saved">Saved %1$s</string>
+    <string name="no_camera">No camera</string>
+    <string name="failed">The camera stopped: %1$s</string>
+    <string name="need_permission">The camera needs the Camera and Storage permissions.</string>
+</resources>

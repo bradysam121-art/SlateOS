@@ -9,6 +9,8 @@
 #   slate-android boot         `start`, for stage 2: waits for the store first
 #   slate-android battery      the battery's log of this session (a line a minute)
 #   slate-android wifi-restart power the Wi-Fi chip off and on under Android
+#   slate-android area-install [--data]  the computer's store onto a K94's
+#                              own read-write area (see AREA_ below)
 #
 # The kernel boots Cascadia's initramfs as it always has: stage 1 brings the
 # USB gadget and its network up, stage 2 ssh and the digitizer.  Android's
@@ -34,6 +36,8 @@ CONF=/etc/slate-android/store.conf
 #   nfs    the userspace NFS server (android/scripts/store.sh) on its own port
 #   flash  files on iOS's System partition, put there by iOS, read here with
 #          k93nand (android/nand): nothing on this side writes to the flash
+#   area   the K94's own read-write area beside iOS (k94area, android/nand):
+#          auto takes it, when there is no computer, before `flash`
 #   dir    a directory that is already there;  none: three sources named below
 STORE_KIND=auto
 # auto's patience with a computer that is on the cable but does not answer yet
@@ -68,6 +72,15 @@ FLASH_PART=System
 FLASH_NBD=/dev/nbd4
 FLASH_MNT=/mnt/ios
 FLASH_DIR=slate
+# The K94's area (raw NAND; k94area serves it): three volumes on AREA_NBD
+# and the two devices after it -- store (ext4: ramdisk.img, gpu/), system
+# (the SquashFS as it is) and data (Android's ext4 /data, read-write and
+# kept).  `slate-android area-install` fills them from the computer's store.
+# The layout must not change once they hold something.  AREA_KEYS is what
+# `k94white.py --keys` writes (Apple's constants: a local build only).
+AREA_NBD=8
+AREA_VOLUMES="area:store=64M area:system=448M area:data"
+AREA_KEYS=/etc/k94keys
 # /data.  image: DATA_SRC, a file or a block device, as it always was.
 # ram: memory (a tmpfs, which the compressed swap takes when it is cold) laid
 # over DATA_SEED, a read-only SquashFS of a prepared /data, if there is one.
@@ -172,6 +185,48 @@ flash_umount() {
     rm -f $RUN/k93nand.pid
 }
 
+# The area, on a K94 only (k94area's commands are a raw NAND's; a K93's
+# PPN flash must never see them).  k94area writes a checkpoint when it
+# stops: TERM, never KILL (a kill loses no data, but the next start then
+# replays the log).
+area_up() {
+    [ "$(cascadia-board 2>/dev/null)" = k94 ] || return 1
+    command -v k94area >/dev/null || { say "no k94area in this image"; return 1; }
+    [ -r "$AREA_KEYS" ] || { say "area: no $AREA_KEYS"; return 1; }
+    [ "$(nbd_size /dev/nbd$((AREA_NBD + 2)))" -gt 0 ] && return 0
+    mkdir -p $RUN
+    step 15 flash
+    K94NAND_KEYS=$AREA_KEYS K94NAND_PIDFILE=$RUN/k94area.pid setsid k94area serve -n $AREA_NBD \
+        $AREA_VOLUMES >$RUN/k94area.log 2>&1 </dev/null &
+    n=0
+    while [ $n -lt 600 ] && [ "$(nbd_size /dev/nbd$((AREA_NBD + 2)))" -le 0 ]; do
+        [ $n -gt 20 ] && ! pgrep -x k94area >/dev/null && break
+        n=$((n+1)); usleep 100000
+    done
+    [ "$(nbd_size /dev/nbd$((AREA_NBD + 2)))" -gt 0 ] || { say "k94area did not start: $(tail -n 1 $RUN/k94area.log 2>/dev/null)"; return 1; }
+    say "area: $(grep -m 1 'mounted in' $RUN/k94area.log | sed 's/^k94area: //')"
+}
+
+area_down() {
+    p=$(cat $RUN/k94area.pid 2>/dev/null)
+    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+        kill -TERM "$p"
+        n=0; while kill -0 "$p" 2>/dev/null && [ $n -lt 600 ]; do usleep 100000; n=$((n+1)); done
+        kill -0 "$p" 2>/dev/null && say "k94area (pid $p) is still stopping: leave it, do not kill it"
+    fi
+    rm -f $RUN/k94area.pid
+}
+
+# the store volume on $ST (read-only), if it holds a store
+area_store() {
+    area_up || return 1
+    mkdir -p $ST
+    mounted $ST || mount -t ext4 -o ro,noatime /dev/nbd$AREA_NBD $ST 2>/dev/null || return 1
+    [ -s $ST/ramdisk.img ] && return 0
+    umount $ST
+    return 1
+}
+
 # auto: decide once per start, and say which
 store_pick() {
     [ "$STORE_KIND" = auto ] || return 0
@@ -185,6 +240,10 @@ store_pick() {
     else
         say "store: no computer on the cable"
     fi
+    if area_store; then
+        STORE_KIND=area; say "store: the tablet's own area (k94area)"; return 0
+    fi
+    area_down
     if flash_mount && [ -s $FLASH_MNT/$FLASH_DIR/system.sfs ]; then
         STORE_KIND=flash; say "store: the tablet's own flash ($FLASH_PART:/$FLASH_DIR)"; return 0
     fi
@@ -201,6 +260,7 @@ store_mount() {
         nfs) mount -t nfs -o "$STORE_NFS_OPTS" "$STORE_NFS" $ST ;;
         dir) mount --bind "$STORE_DIR" $ST ;;
         flash) flash_mount && [ -d $FLASH_MNT/$FLASH_DIR ] && mount --bind $FLASH_MNT/$FLASH_DIR $ST ;;
+        area) area_store ;;
         *) die "unknown STORE_KIND=$STORE_KIND" ;;
     esac
 }
@@ -434,6 +494,24 @@ guard() {
         fi
         [ "$BATTERY_LOG" = 1 ] && [ $((tick % 6)) = 0 ] && battery_line >> $RUN/battery.log
     done
+    # Android's init is gone.  Its own "Power off" powers the iPad off, the
+    # way Linux's poweroff does it: PID 1's USR2 (stage 2's p105_down), which
+    # runs `slate-android stop` first -- /data unmounted, the K94's area
+    # checkpointed.  Its "Restart" starts Android again, Linux staying up.
+    # A stop of ours (137) or a crash is left as it is.
+    n=0; while [ ! -s $RUN/init.exit ] && [ $n -lt 30 ]; do usleep 100000; n=$((n+1)); done
+    case "$(cat $RUN/init.exit 2>/dev/null)" in
+        130) # only when PID 1 catches USR2 (SigCgt bit 11): uncaught, it
+             # would end PID 1, a panic
+             if [ $(( 0x$(awk '/^SigCgt/ { print $2 }' /proc/1/status) & 0x800 )) != 0 ]; then
+                 say "Android powered off: powering the iPad off"
+                 kill -USR2 1
+             else
+                 say "Android powered off; PID 1 has no power-off of its own -- Linux stays up"
+             fi ;;
+        129) say "Android restarted: starting it again"
+             setsid /bin/sh -c '"$0" stop; "$0" start' "$0" </dev/null >/dev/null 2>&1 & ;;
+    esac
 }
 
 battery() {
@@ -475,6 +553,10 @@ start() {
             nbd_detach
             say "WARNING: no network block devices from $STORE_NBD (android/scripts/store.sh up).  Using the image files over NFS: writes to /data can be lost when memory is short"
         fi
+    fi
+    if [ "$STORE_KIND" = area ]; then
+        SYSTEM_SRC=/dev/nbd$((AREA_NBD + 1)); DATA_SRC=/dev/nbd$((AREA_NBD + 2))
+        say "system and data: the area's volumes"
     fi
     [ "$DATA_KIND" = ram ] && DATA_SRC=
     for f in "$RAMDISK_SRC" "$SYSTEM_SRC" $DATA_SRC; do
@@ -534,21 +616,31 @@ start() {
     # process's root still leads to them, and env -i leaves Android's PATH.)
     chroot_bin=$(command -v chroot) || die "no chroot in this image"
     env_bin=$(command -v env) || die "no env in this image"
-    setsid unshare -m -p -f --propagation private /bin/sh -c "
-        cd $A && mount --move $A / || exit 97
+    #
+    # How Android's init ended is kept in $RUN/init.exit: a reboot() in a
+    # PID namespace ends only the namespace, its init killed with SIGINT for
+    # a power-off and SIGHUP for a restart, and unshare passes that on: 130
+    # is Android's "Power off", 129 its "Restart", 137 `slate-android stop`.
+    # guard acts on it.  (The wrapper waits for unshare to learn its status.)
+    inner="cd $A && mount --move $A / || exit 97
         exec $env_bin -i PATH=/sbin:/system/sbin:/system/bin:/system/xbin:/vendor/bin \\
-            $chroot_bin . /init" </dev/null >$RUN/init.out 2>&1 &
-    up=$!
+            $chroot_bin . /init"
+    rm -f $RUN/init.exit $RUN/unshare.pid
+    setsid /bin/sh -c '
+        unshare -m -p -f --propagation private /bin/sh -c "$1" &
+        echo $! > "$2/unshare.pid"
+        wait $!
+        echo $? > "$2/init.exit"' sh "$inner" "$RUN" </dev/null >$RUN/init.out 2>&1 &
     n=0
     while [ $n -lt 50 ]; do
-        c=$(pgrep -P "$up" 2>/dev/null | head -n 1)
-        [ -n "$c" ] && break
+        up=$(cat $RUN/unshare.pid 2>/dev/null)
+        [ -n "$up" ] && c=$(pgrep -P "$up" 2>/dev/null | head -n 1)
+        [ -n "${c:-}" ] && break
         n=$((n+1)); usleep 100000
     done
     [ -n "${c:-}" ] || die "Android's init did not start (see $RUN/init.out)"
     echo "$c" > $RUN/pid
     cut -d. -f1 /proc/uptime > $RUN/start-uptime
-    echo "$up" > $RUN/unshare.pid
     say "Android's init is pid $c here (1 in its namespace)"
     ( trap '' HUP; guard ) </dev/null >/dev/null 2>&1 &
     echo $! > $RUN/guard.pid
@@ -569,6 +661,7 @@ stop() {
     nbd_detach
     mounted $ST && { umount $ST 2>/dev/null || umount -l $ST; }
     flash_umount
+    area_down
     rm -f $RUN/store-kind $RUN/data-kind $RUN/start-uptime $RUN/boot-time
     # the splash left the screen in graphics mode for Android: text again
     [ -x /usr/local/bin/slate-splash ] && /usr/local/bin/slate-splash --console 2>/dev/null
@@ -603,6 +696,43 @@ inside() {
         ANDROID_ROOT=/system ANDROID_DATA=/data HOME=/ TERM="${TERM:-vt100}" "$@"
 }
 
+# The computer's store (over NFS) onto the area: the store volume made anew
+# (ramdisk, GPU pack), the system image onto its volume; /data only when its
+# volume holds no filesystem yet, or with --data (which replaces it).  The
+# area writes no page of zeros, so the mostly empty data image costs only
+# what it holds.  Android must not be running.
+area_install() {
+    initpid >/dev/null && die "Android is running: slate-android stop first"
+    mounted $ST && die "$ST is mounted: slate-android stop first"
+    src=/mnt/store-src dst=/mnt/area-store
+    mkdir -p $src $dst $RUN
+    mounted $src || mount -t nfs -o "$STORE_NFS_OPTS" "$STORE_NFS" $src || die "the computer's store did not mount"
+    for f in ramdisk.img system.sfs data.img; do [ -s $src/$f ] || die "no $src/$f"; done
+    area_up || die "the area did not start"
+    sys=/dev/nbd$((AREA_NBD + 1)) dat=/dev/nbd$((AREA_NBD + 2))
+    [ "$(stat -c %s $src/system.sfs)" -le $(( $(nbd_size $sys) * 512 )) ] || die "system.sfs is larger than the system volume"
+    [ "$(stat -c %s $src/data.img)" -le $(( $(nbd_size $dat) * 512 )) ] || die "data.img is larger than the data volume"
+    say "area-install: the store volume"
+    mkfs.ext4 -q -F -L slate-store /dev/nbd$AREA_NBD && mount -t ext4 /dev/nbd$AREA_NBD $dst || die "no store volume"
+    cp $src/ramdisk.img $dst/ && { [ ! -d $src/gpu ] || cp -a $src/gpu $dst/; } \
+        && { [ ! -f $src/images.sha256 ] || cp $src/images.sha256 $dst/; } || die "copying to the store volume failed"
+    umount $dst
+    say "area-install: system.sfs ($(( $(stat -c %s $src/system.sfs) >> 20 )) MiB)"
+    dd if=$src/system.sfs of=$sys bs=1M conv=fsync 2>/dev/null && cmp -n "$(stat -c %s $src/system.sfs)" $src/system.sfs $sys \
+        || die "the system volume does not match system.sfs"
+    magic=$(dd if=$dat bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' ')
+    if [ "$magic" != 53ef ] || [ "${1:-}" = --data ]; then
+        say "area-install: data.img ($(( $(stat -c %s $src/data.img) >> 20 )) MiB, a while)"
+        dd if=$src/data.img of=$dat bs=1M conv=fsync 2>/dev/null && e2fsck -fn $dat >/dev/null 2>&1 \
+            || die "the data volume did not check clean after the copy"
+    else
+        say "area-install: the data volume already holds Android's /data: kept (--data replaces it)"
+    fi
+    area_down
+    umount $src
+    say "area-install: done; with no computer on the cable (or STORE_KIND=area) Android starts from the area"
+}
+
 case "${1:-}" in
     start)  lock; start ;;
     stop)   stop ;;
@@ -610,6 +740,7 @@ case "${1:-}" in
     shell)  shift; [ $# -gt 0 ] && inside /system/bin/sh -c "$*" || inside /system/bin/sh ;;
     logcat) shift; inside /system/bin/logcat "$@" ;;
     battery) battery ;;
+    area-install) shift; lock; area_install "$@" ;;
     wifi-restart) initpid >/dev/null || die "Android is not running"; wifi_restart "asked for" ;;
     boot)
         lock

@@ -24,6 +24,17 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$ROOT":/src:ro -v "$OUT":/out cas
     $CC -I $T -o /out/k93recover /src/android/nand/k93recover.c $T/ppn.c
     # and the launcher'"'"'s helper that mounts an image file without caching the file itself
     arm-linux-gnueabihf-gcc -static -O2 -Wall -o /out/slate-loop /src/android/target/slate-loop.c
+    # the K94'"'"'s raw NAND (no ppn.c: its own read-only opcode list)
+    arm-linux-gnueabihf-gcc -static -O2 -Wall -o /out/k94raw /src/android/nand/k94raw.c
+    arm-linux-gnueabihf-gcc -static -O2 -Wall -o /out/k94nand /src/android/nand/k94nand.c
+    # the A5'"'"'s hardware AES (CDMA) for the UID-derived keys
+    arm-linux-gnueabihf-gcc -static -O2 -Wall -o /out/k94aes /src/android/nand/k94aes.c
+    # Data Protection: a file's contents with its own key
+    arm-linux-gnueabihf-gcc -static -O2 -Wall -o /out/k94file /src/android/nand/k94file.c
+    # the one tool that writes: erase and program, one named block at a time
+    arm-linux-gnueabihf-gcc -static -O2 -Wall -o /out/k94prog /src/android/nand/k94prog.c
+    # Linux's own read-write area in VSVFL's unused spares, served with iOS's partitions
+    arm-linux-gnueabihf-gcc -static -O2 -Wall -o /out/k94area /src/android/nand/k94area.c
     rm -rf $T
 '
-ls -la "$OUT"/k93scan "$OUT"/k93nand "$OUT"/k93recover "$OUT"/slate-loop
+ls -la "$OUT"/k93scan "$OUT"/k93nand "$OUT"/k93recover "$OUT"/slate-loop "$OUT"/k94raw "$OUT"/k94nand "$OUT"/k94aes "$OUT"/k94file "$OUT"/k94prog "$OUT"/k94area

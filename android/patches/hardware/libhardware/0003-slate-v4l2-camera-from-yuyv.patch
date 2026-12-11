@@ -1,0 +1,1807 @@
+diff --git a/modules/camera/3_4/Android.mk b/modules/camera/3_4/Android.mk
+index d4201ba..dc32d14 100644
+--- a/modules/camera/3_4/Android.mk
++++ b/modules/camera/3_4/Android.mk
+@@ -26,11 +26,12 @@ v4l2_shared_libs := \
+   libcamera_metadata \
+   libcutils \
+   libhardware \
++  libjpeg \
+   liblog \
+   libsync \
+   libutils \
+ 
+-v4l2_static_libs :=
++v4l2_static_libs := libyuv_static
+ 
+ v4l2_cflags := -fno-short-enums -Wall -Wextra -fvisibility=hidden
+ 
+@@ -45,6 +46,7 @@ v4l2_src_files := \
+   metadata/metadata.cpp \
+   metadata/metadata_reader.cpp \
+   request_tracker.cpp \
++  slate_frame_writer.cpp \
+   static_properties.cpp \
+   stream_format.cpp \
+   v4l2_camera.cpp \
+diff --git a/modules/camera/3_4/format_metadata_factory.cpp b/modules/camera/3_4/format_metadata_factory.cpp
+index a08f9a8..799cc60 100644
+--- a/modules/camera/3_4/format_metadata_factory.cpp
++++ b/modules/camera/3_4/format_metadata_factory.cpp
+@@ -16,47 +16,55 @@
+ 
+ #include "format_metadata_factory.h"
+ 
++#include <algorithm>
++#include <cmath>
++#include <map>
++
++#include <linux/videodev2.h>
++#include <system/graphics.h>
++
+ #include "metadata/array_vector.h"
+ #include "metadata/partial_metadata_factory.h"
+ #include "metadata/property.h"
+ 
+ namespace v4l2_camera_hal {
+ 
+-static int GetHalFormats(const std::shared_ptr<V4L2Wrapper>& device,
+-                         std::set<int32_t>* result_formats) {
+-  if (!result_formats) {
+-    HAL_LOGE("Null result formats pointer passed");
+-    return -EINVAL;
+-  }
+-
+-  std::set<uint32_t> v4l2_formats;
+-  int res = device->GetFormats(&v4l2_formats);
+-  if (res) {
+-    HAL_LOGE("Failed to get device formats.");
+-    return res;
+-  }
+-  for (auto v4l2_format : v4l2_formats) {
+-    int32_t hal_format = StreamFormat::V4L2ToHalPixelFormat(v4l2_format);
+-    if (hal_format < 0) {
+-      // Unrecognized/unused format. Skip it.
+-      continue;
++// Slate: the device streams packed YUYV only (the iPad's H4 ISP); every
++// format Android asks for is made from it in the HAL (slate_frame_writer),
++// at any of the sensor's sizes or a standard size cut from one of them.
++static const int32_t kHalFormats[] = {
++    HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, HAL_PIXEL_FORMAT_YCbCr_420_888,
++    HAL_PIXEL_FORMAT_BLOB};
++static const int32_t kStandardSizes[][2] = {
++    {1280, 960}, {1280, 720}, {1024, 768}, {960, 720}, {800, 600},
++    {640, 480},  {640, 360},  {352, 288},  {320, 240}, {176, 144}};
++// Encoding a JPEG takes about this long on an A5.
++static const int64_t kJpegStallNs = 200000000;
++// The framework wants a minimum frame rate of at most 15.
++static const int64_t kMaxFrameDurationNs = 1000000000LL / 15;
++
++std::array<int32_t, 2> ChooseSensorMode(
++    const std::set<std::array<int32_t, 2>>& modes, int32_t width,
++    int32_t height) {
++  std::array<int32_t, 2> best = {{0, 0}};
++  double best_err = 0;
++  for (const auto& m : modes) {
++    if (m[0] < width || m[1] < height) continue;
++    // How far the aspect ratios are apart; within 1% is the same.
++    double err = std::abs(double(m[0]) * height - double(width) * m[1]) /
++                 (double(m[1]) * height);
++    if (!best[0] || err < best_err - 0.01 ||
++        (err < best_err + 0.01 && m[0] * m[1] < best[0] * best[1])) {
++      best = m;
++      best_err = err;
+     }
+-    result_formats->insert(hal_format);
+   }
+-
+-  // In addition to well-defined formats, there may be an
+-  // "Implementation Defined" format chosen by the HAL (in this
+-  // case what that means is managed by the StreamFormat class).
+-
+-  // Get the V4L2 format for IMPLEMENTATION_DEFINED.
+-  int v4l2_format = StreamFormat::HalToV4L2PixelFormat(
+-      HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED);
+-  // If it's available, add IMPLEMENTATION_DEFINED to the result set.
+-  if (v4l2_format && v4l2_formats.count(v4l2_format) > 0) {
+-    result_formats->insert(HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED);
++  if (!best[0]) {
++    for (const auto& m : modes) {
++      if (m[0] * m[1] > best[0] * best[1]) best = m;
++    }
+   }
+-
+-  return 0;
++  return best;
+ }
+ 
+ int AddFormatComponents(
+@@ -64,134 +72,80 @@ int AddFormatComponents(
+     std::insert_iterator<PartialMetadataSet> insertion_point) {
+   HAL_LOG_ENTER();
+ 
+-  // Get all supported formats.
+-  std::set<int32_t> hal_formats;
+-  int res = GetHalFormats(device, &hal_formats);
++  std::set<uint32_t> v4l2_formats;
++  int res = device->GetFormats(&v4l2_formats);
+   if (res) {
++    HAL_LOGE("Failed to get device formats.");
+     return res;
+   }
+-
+-  // Requirements check: need to support YCbCr_420_888, JPEG,
+-  // and "Implementation Defined".
+-  if (hal_formats.find(HAL_PIXEL_FORMAT_YCbCr_420_888) == hal_formats.end()) {
+-    HAL_LOGE("YCbCr_420_888 not supported by device.");
+-    return -ENODEV;
+-  } else if (hal_formats.find(HAL_PIXEL_FORMAT_BLOB) == hal_formats.end()) {
+-    HAL_LOGE("JPEG not supported by device.");
+-    return -ENODEV;
+-  } else if (hal_formats.find(HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED) ==
+-             hal_formats.end()) {
+-    HAL_LOGE("HAL implementation defined format not supported by device.");
++  if (!v4l2_formats.count(V4L2_PIX_FMT_YUYV)) {
++    HAL_LOGE("Device does not stream YUYV.");
+     return -ENODEV;
+   }
+ 
+-  // Find sizes and frame/stall durations for all formats.
+-  // We also want to find the smallest max frame duration amongst all formats,
+-  // And the largest min frame duration amongst YUV (i.e. largest max frame rate
+-  // supported by all YUV sizes).
++  std::set<std::array<int32_t, 2>> modes;
++  res = device->GetFormatFrameSizes(V4L2_PIX_FMT_YUYV, &modes);
++  if (res || modes.empty()) {
++    HAL_LOGE("Failed to get the YUYV frame sizes.");
++    return res ? res : -ENODEV;
++  }
++
++  // Each mode's frame duration range.
++  std::map<std::array<int32_t, 2>, std::array<int64_t, 2>> mode_durations;
++  int64_t max_frame_duration = 0;
++  std::array<int32_t, 2> largest = {{0, 0}};
++  for (const auto& m : modes) {
++    std::array<int64_t, 2> range;
++    res = device->GetFormatFrameDurationRange(V4L2_PIX_FMT_YUYV, m, &range);
++    if (res) {
++      HAL_LOGE("Failed to get frame durations for %d x %d", m[0], m[1]);
++      return res;
++    }
++    mode_durations[m] = range;
++    max_frame_duration = std::max(max_frame_duration, range[1]);
++    if (m[0] * m[1] > largest[0] * largest[1]) largest = m;
++  }
++  max_frame_duration = std::max(max_frame_duration, kMaxFrameDurationNs);
++
++  std::set<std::array<int32_t, 2>> sizes(modes);
++  for (const auto& s : kStandardSizes) {
++    if (s[0] <= largest[0] && s[1] <= largest[1]) {
++      sizes.insert({{s[0], s[1]}});
++    }
++  }
++
+   // Stream configs are {format, width, height, direction} (input or output).
+   ArrayVector<int32_t, 4> stream_configs;
+   // Frame durations are {format, width, height, duration} (duration in ns).
+   ArrayVector<int64_t, 4> min_frame_durations;
+   // Stall durations are {format, width, height, duration} (duration in ns).
+   ArrayVector<int64_t, 4> stall_durations;
+-  int64_t min_max_frame_duration = std::numeric_limits<int64_t>::max();
+-  int64_t max_min_frame_duration_yuv = std::numeric_limits<int64_t>::min();
+-  for (auto hal_format : hal_formats) {
+-    // Get the corresponding V4L2 format.
+-    uint32_t v4l2_format = StreamFormat::HalToV4L2PixelFormat(hal_format);
+-    if (v4l2_format == 0) {
+-      // Unrecognized/unused format. Should never happen since hal_formats
+-      // came from translating a bunch of V4L2 formats above.
+-      HAL_LOGE("Couldn't find V4L2 format for HAL format %d", hal_format);
+-      return -ENODEV;
+-    }
+-
+-    // Get the available sizes for this format.
+-    std::set<std::array<int32_t, 2>> frame_sizes;
+-    res = device->GetFormatFrameSizes(v4l2_format, &frame_sizes);
+-    if (res) {
+-      HAL_LOGE("Failed to get all frame sizes for format %d", v4l2_format);
+-      return res;
+-    }
+-
+-    for (const auto& frame_size : frame_sizes) {
+-      // Note the format and size combination in stream configs.
++  int64_t slowest_min_frame_duration = 0;
++  for (const auto& size : sizes) {
++    const int64_t duration =
++        mode_durations[ChooseSensorMode(modes, size[0], size[1])][0];
++    slowest_min_frame_duration =
++        std::max(slowest_min_frame_duration, duration);
++    for (int32_t hal_format : kHalFormats) {
+       stream_configs.push_back(
+-          {{hal_format,
+-            frame_size[0],
+-            frame_size[1],
++          {{hal_format, size[0], size[1],
+             ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT}});
+-
+-      // Find the duration range for this format and size.
+-      std::array<int64_t, 2> duration_range;
+-      res = device->GetFormatFrameDurationRange(
+-          v4l2_format, frame_size, &duration_range);
+-      if (res) {
+-        HAL_LOGE(
+-            "Failed to get frame duration range for format %d, "
+-            "size %u x %u",
+-            v4l2_format,
+-            frame_size[0],
+-            frame_size[1]);
+-        return res;
+-      }
+-      int64_t size_min_frame_duration = duration_range[0];
+-      int64_t size_max_frame_duration = duration_range[1];
+-      min_frame_durations.push_back({{hal_format,
+-                                      frame_size[0],
+-                                      frame_size[1],
+-                                      size_min_frame_duration}});
+-
+-      // Note the stall duration for this format and size.
+-      // Usually 0 for non-jpeg, non-zero for JPEG.
+-      // Randomly choosing absurd 1 sec for JPEG. Unsure what this breaks.
+-      int64_t stall_duration = 0;
+-      if (hal_format == HAL_PIXEL_FORMAT_BLOB) {
+-        stall_duration = 1000000000;
+-      }
++      min_frame_durations.push_back(
++          {{hal_format, size[0], size[1], duration}});
+       stall_durations.push_back(
+-          {{hal_format, frame_size[0], frame_size[1], stall_duration}});
+-
+-      // Update our search for general min & max frame durations.
+-      // In theory max frame duration (min frame rate) should be consistent
+-      // between all formats, but we check and only advertise the smallest
+-      // available max duration just in case.
+-      if (size_max_frame_duration < min_max_frame_duration) {
+-        min_max_frame_duration = size_max_frame_duration;
+-      }
+-      // We only care about the largest min frame duration
+-      // (smallest max frame rate) for YUV sizes.
+-      if (hal_format == HAL_PIXEL_FORMAT_YCbCr_420_888 &&
+-          size_min_frame_duration > max_min_frame_duration_yuv) {
+-        max_min_frame_duration_yuv = size_min_frame_duration;
+-      }
++          {{hal_format, size[0], size[1],
++            hal_format == HAL_PIXEL_FORMAT_BLOB ? kJpegStallNs : 0}});
+     }
+   }
+ 
+-  // Convert from frame durations measured in ns.
+-  // Min fps supported by all formats.
+-  int32_t min_fps = 1000000000 / min_max_frame_duration;
+-  if (min_fps > 15) {
+-    HAL_LOGE("Minimum FPS %d is larger than HAL max allowable value of 15",
+-             min_fps);
+-    return -ENODEV;
+-  }
+-  // Max fps supported by all YUV formats.
+-  int32_t max_yuv_fps = 1000000000 / max_min_frame_duration_yuv;
+-  // ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES should be at minimum
+-  // {mi, ma}, {ma, ma} where mi and ma are min and max frame rates for
+-  // YUV_420_888. Min should be at most 15.
++  const int32_t min_fps = (1000000000LL + max_frame_duration - 1) /
++                          max_frame_duration;
++  // Max fps every size can do (29.97 is 30).
++  const int32_t max_fps = (1000000000LL + slowest_min_frame_duration / 2) /
++                          slowest_min_frame_duration;
+   std::vector<std::array<int32_t, 2>> fps_ranges;
+-  fps_ranges.push_back({{min_fps, max_yuv_fps}});
+-
+-  std::array<int32_t, 2> video_fps_range;
+-  int32_t video_fps = 30;
+-  if (video_fps >= max_yuv_fps) {
+-    video_fps_range = {{max_yuv_fps, max_yuv_fps}};
+-  } else {
+-    video_fps_range = {{video_fps, video_fps}};
+-  }
++  fps_ranges.push_back({{min_fps, max_fps}});
++  std::array<int32_t, 2> video_fps_range = {{max_fps, max_fps}};
+   fps_ranges.push_back(video_fps_range);
+ 
+   // Construct the metadata components.
+@@ -204,7 +158,7 @@ int AddFormatComponents(
+   insertion_point = std::make_unique<Property<ArrayVector<int64_t, 4>>>(
+       ANDROID_SCALER_AVAILABLE_STALL_DURATIONS, std::move(stall_durations));
+   insertion_point = std::make_unique<Property<int64_t>>(
+-      ANDROID_SENSOR_INFO_MAX_FRAME_DURATION, min_max_frame_duration);
++      ANDROID_SENSOR_INFO_MAX_FRAME_DURATION, max_frame_duration);
+   // TODO(b/31019725): This should probably not be a NoEffect control.
+   insertion_point = NoEffectMenuControl<std::array<int32_t, 2>>(
+       ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
+diff --git a/modules/camera/3_4/format_metadata_factory.h b/modules/camera/3_4/format_metadata_factory.h
+index 4cf5952..6e7d552 100644
+--- a/modules/camera/3_4/format_metadata_factory.h
++++ b/modules/camera/3_4/format_metadata_factory.h
+@@ -33,6 +33,13 @@ int AddFormatComponents(
+     std::shared_ptr<V4L2Wrapper> device,
+     std::insert_iterator<PartialMetadataSet> insertion_point);
+ 
++// Slate: the sensor mode (a YUYV frame size) that streams of up to
++// |width| x |height| are cut from: the smallest that covers it, preferring
++// its aspect ratio; the largest mode if none covers it.
++std::array<int32_t, 2> ChooseSensorMode(
++    const std::set<std::array<int32_t, 2>>& modes, int32_t width,
++    int32_t height);
++
+ }  // namespace v4l2_camera_hal
+ 
+ #endif  // V4L2_CAMERA_HAL_FORMAT_METADATA_FACTORY_H_
+diff --git a/modules/camera/3_4/v4l2_camera.cpp b/modules/camera/3_4/v4l2_camera.cpp
+index 3e5b859..74581c9 100644
+--- a/modules/camera/3_4/v4l2_camera.cpp
++++ b/modules/camera/3_4/v4l2_camera.cpp
+@@ -21,12 +21,14 @@
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ 
++#include <algorithm>
+ #include <cstdlib>
+ 
+ #include <camera/CameraMetadata.h>
+ #include <hardware/camera3.h>
+ 
+ #include "common.h"
++#include "format_metadata_factory.h"
+ #include "function_thread.h"
+ #include "metadata/metadata_common.h"
+ #include "stream_format.h"
+@@ -36,17 +38,12 @@
+ 
+ namespace v4l2_camera_hal {
+ 
+-// Helper function for managing metadata.
+-static std::vector<int32_t> getMetadataKeys(const camera_metadata_t* metadata) {
+-  std::vector<int32_t> keys;
+-  size_t num_entries = get_camera_metadata_entry_count(metadata);
+-  for (size_t i = 0; i < num_entries; ++i) {
+-    camera_metadata_ro_entry_t entry;
+-    get_camera_metadata_ro_entry(metadata, i, &entry);
+-    keys.push_back(entry.tag);
+-  }
+-  return keys;
+-}
++// Slate: what a JPEG is encoded at unless the request says otherwise.
++static const int kDefaultJpegQuality = 95;
++// How long a frame may take to come (the slowest mode is under 40 ms).
++static const int kFrameTimeoutMs = 1000;
++// Buffers of each stream the framework may have with the HAL at once.
++static const uint32_t kMaxBuffersPerStream = 2;
+ 
+ V4L2Camera* V4L2Camera::NewV4L2Camera(int id, const std::string path) {
+   HAL_LOG_ENTER();
+@@ -64,21 +61,29 @@ V4L2Camera* V4L2Camera::NewV4L2Camera(int id, const std::string path) {
+     return nullptr;
+   }
+ 
+-  return new V4L2Camera(id, std::move(v4l2_wrapper), std::move(metadata));
++  std::unique_ptr<FrameWriter> writer(FrameWriter::NewFrameWriter());
++  if (!writer) {
++    HAL_LOGE("Failed to initialize the frame writer.");
++    return nullptr;
++  }
++
++  return new V4L2Camera(id, std::move(v4l2_wrapper), std::move(metadata),
++                        std::move(writer));
+ }
+ 
+ V4L2Camera::V4L2Camera(int id,
+                        std::shared_ptr<V4L2Wrapper> v4l2_wrapper,
+-                       std::unique_ptr<Metadata> metadata)
++                       std::unique_ptr<Metadata> metadata,
++                       std::unique_ptr<FrameWriter> writer)
+     : default_camera_hal::Camera(id),
+       device_(std::move(v4l2_wrapper)),
+       metadata_(std::move(metadata)),
++      writer_(std::move(writer)),
++      capture_size_({{0, 0}}),
++      capture_thread_(new FunctionThread(
++          std::bind(&V4L2Camera::captureRequest, this))),
+       max_input_streams_(0),
+-      max_output_streams_({{0, 0, 0}}),
+-      buffer_enqueuer_(new FunctionThread(
+-          std::bind(&V4L2Camera::enqueueRequestBuffers, this))),
+-      buffer_dequeuer_(new FunctionThread(
+-          std::bind(&V4L2Camera::dequeueRequestBuffers, this))) {
++      max_output_streams_({{0, 0, 0}}) {
+   HAL_LOG_ENTER();
+ }
+ 
+@@ -97,42 +102,36 @@ int V4L2Camera::connect() {
+   connection_.reset(new V4L2Wrapper::Connection(device_));
+   if (connection_->status()) {
+     HAL_LOGE("Failed to connect to device.");
+-    return connection_->status();
++    int res = connection_->status();
++    connection_.reset();
++    return res;
+   }
+-
+-  // TODO(b/29185945): confirm this is a supported device.
+-  // This is checked by the HAL, but the device at |device_|'s path may
+-  // not be the same one that was there when the HAL was loaded.
+-  // (Alternatively, better hotplugging support may make this unecessary
+-  // by disabling cameras that get disconnected and checking newly connected
+-  // cameras, so connect() is never called on an unsupported camera)
+-
+-  // TODO(b/29158098): Inform service of any flashes that are no longer
+-  // available because this camera is in use.
+   return 0;
+ }
+ 
+ void V4L2Camera::disconnect() {
+   HAL_LOG_ENTER();
+ 
++  {
++    std::lock_guard<std::mutex> guard(request_queue_lock_);
++    while (!request_queue_.empty()) request_queue_.pop();
++  }
++  std::lock_guard<std::mutex> guard(capture_lock_);
++  device_->StreamOff();
+   connection_.reset();
+-
+-  // TODO(b/29158098): Inform service of any flashes that are available again
+-  // because this camera is no longer in use.
++  capture_size_ = {{0, 0}};
+ }
+ 
+ int V4L2Camera::flushBuffers() {
+   HAL_LOG_ENTER();
+ 
+-  int res = device_->StreamOff();
+-
+-  // This is not strictly necessary, but prevents a buildup of aborted
+-  // requests in the in_flight_ map. These should be cleared
+-  // whenever the stream is turned off.
+-  std::lock_guard<std::mutex> guard(in_flight_lock_);
+-  in_flight_.clear();
+-
+-  return res;
++  // The framework has had these back, with errors (Camera::flush).
++  {
++    std::lock_guard<std::mutex> guard(request_queue_lock_);
++    while (!request_queue_.empty()) request_queue_.pop();
++  }
++  std::lock_guard<std::mutex> guard(capture_lock_);
++  return device_->StreamOff();
+ }
+ 
+ int V4L2Camera::initStaticInfo(android::CameraMetadata* out) {
+@@ -180,18 +179,10 @@ void V4L2Camera::initDeviceInfo(camera_info_t* info) {
+ int V4L2Camera::initDevice() {
+   HAL_LOG_ENTER();
+ 
+-  // Start the buffer enqueue/dequeue threads if they're not already running.
+-  if (!buffer_enqueuer_->isRunning()) {
+-    android::status_t res = buffer_enqueuer_->run("Enqueue buffers");
+-    if (res != android::OK) {
+-      HAL_LOGE("Failed to start buffer enqueue thread: %d", res);
+-      return -ENODEV;
+-    }
+-  }
+-  if (!buffer_dequeuer_->isRunning()) {
+-    android::status_t res = buffer_dequeuer_->run("Dequeue buffers");
++  if (!capture_thread_->isRunning()) {
++    android::status_t res = capture_thread_->run("V4L2 capture");
+     if (res != android::OK) {
+-      HAL_LOGE("Failed to start buffer dequeue thread: %d", res);
++      HAL_LOGE("Failed to start capture thread: %d", res);
+       return -ENODEV;
+     }
+   }
+@@ -203,8 +194,6 @@ int V4L2Camera::enqueueRequest(
+     std::shared_ptr<default_camera_hal::CaptureRequest> request) {
+   HAL_LOG_ENTER();
+ 
+-  // Assume request validated before calling this function.
+-  // (For now, always exactly 1 output buffer, no inputs).
+   {
+     std::lock_guard<std::mutex> guard(request_queue_lock_);
+     request_queue_.push(request);
+@@ -227,20 +216,14 @@ V4L2Camera::dequeueRequest() {
+   return request;
+ }
+ 
+-bool V4L2Camera::enqueueRequestBuffers() {
++bool V4L2Camera::captureRequest() {
+   // Get a request from the queue (blocks this thread until one is available).
+   std::shared_ptr<default_camera_hal::CaptureRequest> request =
+       dequeueRequest();
+ 
+-  // Assume request validated before being added to the queue
+-  // (For now, always exactly 1 output buffer, no inputs).
++  std::lock_guard<std::mutex> guard(capture_lock_);
+ 
+-  // Setting and getting settings are best effort here,
+-  // since there's no way to know through V4L2 exactly what
+-  // settings are used for a buffer unless we were to enqueue them
+-  // one at a time, which would be too slow.
+-
+-  // Set the requested settings
++  // Settings are best effort: V4L2 can't say which frame they reached.
+   int res = metadata_->SetRequestSettings(request->settings);
+   if (res) {
+     HAL_LOGE("Failed to set settings.");
+@@ -248,80 +231,72 @@ bool V4L2Camera::enqueueRequestBuffers() {
+     return true;
+   }
+ 
+-  // Replace the requested settings with a snapshot of
+-  // the used settings/state immediately before enqueue.
+-  res = metadata_->FillResultMetadata(&request->settings);
++  const StreamFormat* format = device_->format();
++  if (!format || !capture_size_[0] || device_->StreamOn()) {
++    HAL_LOGE("Device failed to turn on stream.");
++    completeRequest(request, -ENODEV);
++    return true;
++  }
++
++  // The newest frame: wait for one, then skip to the last one done.
++  uint32_t index;
++  const uint8_t* data;
++  uint32_t used;
++  res = device_->DequeueBuffer(&index, &data, &used, kFrameTimeoutMs);
+   if (res) {
+-    // Note: since request is a shared pointer, this may happen if another
+-    // thread has already decided to complete the request (e.g. via flushing),
+-    // since that locks the metadata (in that case, this failing is fine,
+-    // and completeRequest will simply do nothing).
+-    HAL_LOGE("Failed to fill result metadata.");
++    HAL_LOGE("No frame from the device: %d", res);
+     completeRequest(request, res);
+     return true;
+   }
+-
+-  // Actually enqueue the buffer for capture.
+-  {
+-    std::lock_guard<std::mutex> guard(in_flight_lock_);
+-
+-    uint32_t index;
+-    res = device_->EnqueueBuffer(&request->output_buffers[0], &index);
+-    if (res) {
+-      HAL_LOGE("Device failed to enqueue buffer.");
+-      completeRequest(request, res);
+-      return true;
++  for (;;) {
++    uint32_t next_index;
++    const uint8_t* next_data;
++    uint32_t next_used;
++    if (device_->DequeueBuffer(&next_index, &next_data, &next_used, 0)) {
++      break;
+     }
++    device_->RequeueBuffer(index);
++    index = next_index;
++    data = next_data;
++    used = next_used;
++  }
+ 
+-    // Make sure the stream is on (no effect if already on).
+-    res = device_->StreamOn();
+-    if (res) {
+-      HAL_LOGE("Device failed to turn on stream.");
+-      // Don't really want to send an error for only the request here,
+-      // since this is a full device error.
+-      // TODO: Should trigger full flush.
+-      return true;
+-    }
++  // A snapshot of the settings/state the frame was taken with.
++  res = metadata_->FillResultMetadata(&request->settings);
++  if (res) {
++    // As with flushing: another thread may have completed it already.
++    HAL_LOGE("Failed to fill result metadata.");
++    device_->RequeueBuffer(index);
++    completeRequest(request, res);
++    return true;
++  }
+ 
+-    // Note: the request should be dequeued/flushed from the device
+-    // before removal from in_flight_.
+-    in_flight_.emplace(index, request);
+-    buffers_in_flight_.notify_one();
++  YuyvFrame frame = {data, static_cast<uint32_t>(capture_size_[0]),
++                     static_cast<uint32_t>(capture_size_[1]),
++                     format->bytes_per_line()};
++  if (frame.stride < frame.width * 2 || used < frame.stride * frame.height) {
++    HAL_LOGE("Short frame: %u bytes for %u x %u.", used, frame.width,
++             frame.height);
++    device_->RequeueBuffer(index);
++    completeRequest(request, -EIO);
++    return true;
+   }
+ 
+-  return true;
+-}
++  int quality = kDefaultJpegQuality;
++  const android::CameraMetadata& settings = request->settings;
++  camera_metadata_ro_entry_t entry = settings.find(ANDROID_JPEG_QUALITY);
++  if (entry.count == 1 && entry.data.u8[0] >= 1 && entry.data.u8[0] <= 100) {
++    quality = entry.data.u8[0];
++  }
+ 
+-bool V4L2Camera::dequeueRequestBuffers() {
+-  // Dequeue a buffer.
+-  uint32_t result_index;
+-  int res = device_->DequeueBuffer(&result_index);
+-  if (res) {
+-    if (res == -EAGAIN) {
+-      // EAGAIN just means nothing to dequeue right now.
+-      // Wait until something is available before looping again.
+-      std::unique_lock<std::mutex> lock(in_flight_lock_);
+-      while (in_flight_.empty()) {
+-        buffers_in_flight_.wait(lock);
+-      }
+-    } else {
+-      HAL_LOGW("Device failed to dequeue buffer: %d", res);
++  for (auto& buffer : request->output_buffers) {
++    if (writer_->Write(frame, &buffer, quality)) {
++      buffer.status = CAMERA3_BUFFER_STATUS_ERROR;
+     }
+-    return true;
+   }
++  device_->RequeueBuffer(index);
+ 
+-  // Find the associated request and complete it.
+-  std::lock_guard<std::mutex> guard(in_flight_lock_);
+-  auto index_request = in_flight_.find(result_index);
+-  if (index_request != in_flight_.end()) {
+-    completeRequest(index_request->second, 0);
+-    in_flight_.erase(index_request);
+-  } else {
+-    HAL_LOGW(
+-        "Dequeued non in-flight buffer index %d. "
+-        "This buffer may have been flushed from the HAL but not the device.",
+-        index_request->first);
+-  }
++  completeRequest(request, 0);
+   return true;
+ }
+ 
+@@ -344,42 +319,31 @@ bool V4L2Camera::validateDataspacesAndRotations(
+ int V4L2Camera::setupStreams(camera3_stream_configuration_t* stream_config) {
+   HAL_LOG_ENTER();
+ 
+-  std::lock_guard<std::mutex> guard(in_flight_lock_);
+-  // The framework should be enforcing this, but doesn't hurt to be safe.
+-  if (!in_flight_.empty()) {
+-    HAL_LOGE("Can't set device format while frames are in flight.");
+-    return -EINVAL;
+-  }
++  std::lock_guard<std::mutex> guard(capture_lock_);
+ 
+-  // stream_config should have been validated; assume at least 1 stream.
+-  camera3_stream_t* stream = stream_config->streams[0];
+-  int format = stream->format;
+-  uint32_t width = stream->width;
+-  uint32_t height = stream->height;
+-
+-  if (stream_config->num_streams > 1) {
+-    // TODO(b/29939583):  V4L2 doesn't actually support more than 1
+-    // stream at a time. If not all streams are the same format
+-    // and size, error. Note that this means the HAL is not spec-compliant.
+-    // Technically, this error should be thrown during validation, but
+-    // since it isn't a spec-valid error validation isn't set up to check it.
+-    for (uint32_t i = 1; i < stream_config->num_streams; ++i) {
+-      stream = stream_config->streams[i];
+-      if (stream->format != format || stream->width != width ||
+-          stream->height != height) {
+-        HAL_LOGE(
+-            "V4L2 only supports 1 stream configuration at a time "
+-            "(stream 0 is format %d, width %u, height %u, "
+-            "stream %d is format %d, width %u, height %u).",
+-            format,
+-            width,
+-            height,
+-            i,
+-            stream->format,
+-            stream->width,
+-            stream->height);
+-        return -EINVAL;
+-      }
++  // Slate: one sensor mode for all the streams, the one the largest is cut
++  // from; the frame writer crops and scales it for each.
++  uint32_t width = 0, height = 0;
++  for (uint32_t i = 0; i < stream_config->num_streams; ++i) {
++    const camera3_stream_t* stream = stream_config->streams[i];
++    if (stream->stream_type != CAMERA3_STREAM_OUTPUT) {
++      HAL_LOGE("Stream %u is not an output stream.", i);
++      return -EINVAL;
++    }
++    if (uint64_t(stream->width) * stream->height > uint64_t(width) * height &&
++        stream->format != HAL_PIXEL_FORMAT_BLOB) {
++      width = stream->width;
++      height = stream->height;
++    }
++  }
++  // A JPEG's size is the stream's; only when it is the only stream does it
++  // pick the mode.
++  for (uint32_t i = 0; i < stream_config->num_streams; ++i) {
++    const camera3_stream_t* stream = stream_config->streams[i];
++    if (stream->format == HAL_PIXEL_FORMAT_BLOB &&
++        uint64_t(stream->width) * stream->height > uint64_t(width) * height) {
++      width = stream->width;
++      height = stream->height;
+     }
+   }
+ 
+@@ -390,50 +354,47 @@ int V4L2Camera::setupStreams(camera3_stream_configuration_t* stream_config) {
+     return -ENODEV;
+   }
+ 
+-  StreamFormat stream_format(format, width, height);
+-  uint32_t max_buffers = 0;
+-  res = device_->SetFormat(stream_format, &max_buffers);
+-  if (res) {
+-    HAL_LOGE("Failed to set device to correct format for stream: %d.", res);
++  if (modes_.empty() &&
++      (device_->GetFormatFrameSizes(V4L2_PIX_FMT_YUYV, &modes_) ||
++       modes_.empty())) {
++    HAL_LOGE("Failed to get the sensor's modes.");
+     return -ENODEV;
+   }
+-
+-  // Sanity check.
+-  if (max_buffers < 1) {
+-    HAL_LOGE("Setting format resulted in an invalid maximum of %u buffers.",
+-             max_buffers);
++  std::array<int32_t, 2> mode = ChooseSensorMode(modes_, width, height);
++
++  v4l2_format v4l2_fmt;
++  memset(&v4l2_fmt, 0, sizeof(v4l2_fmt));
++  v4l2_fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++  v4l2_fmt.fmt.pix.width = mode[0];
++  v4l2_fmt.fmt.pix.height = mode[1];
++  v4l2_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
++  uint32_t max_buffers = 0;
++  res = device_->SetFormat(StreamFormat(v4l2_fmt), &max_buffers);
++  if (res || max_buffers < 2) {
++    HAL_LOGE("Failed to set the sensor to %d x %d YUYV: %d (%u buffers).",
++             mode[0], mode[1], res, max_buffers);
++    capture_size_ = {{0, 0}};
+     return -ENODEV;
+   }
++  capture_size_ = mode;
++  // Every mode is a JPEG size too; the largest is the largest JPEG.
++  uint32_t max_pixels = 0;
++  for (const auto& m : modes_) {
++    max_pixels = std::max(max_pixels, uint32_t(m[0] * m[1]));
++  }
++  writer_->SetMaxJpegPixels(max_pixels);
++  HAL_LOGI("%u streams, largest %u x %u, from the %d x %d mode.",
++           stream_config->num_streams, width, height, mode[0], mode[1]);
+ 
+-  // Set all the streams dataspaces, usages, and max buffers.
+   for (uint32_t i = 0; i < stream_config->num_streams; ++i) {
+-    stream = stream_config->streams[i];
+-
+-    // Max buffers as reported by the device.
+-    stream->max_buffers = max_buffers;
+-
+-    // Usage: currently using sw graphics.
+-    switch (stream->stream_type) {
+-      case CAMERA3_STREAM_INPUT:
+-        stream->usage = GRALLOC_USAGE_SW_READ_OFTEN;
+-        break;
+-      case CAMERA3_STREAM_OUTPUT:
+-        stream->usage = GRALLOC_USAGE_SW_WRITE_OFTEN;
+-        break;
+-      case CAMERA3_STREAM_BIDIRECTIONAL:
+-        stream->usage =
+-            GRALLOC_USAGE_SW_READ_OFTEN | GRALLOC_USAGE_SW_WRITE_OFTEN;
+-        break;
+-      default:
+-        // nothing to do.
+-        break;
++    camera3_stream_t* stream = stream_config->streams[i];
++    stream->max_buffers = kMaxBuffersPerStream;
++    // Written by the CPU; "camera write" also tells gralloc.default to make
++    // an implementation-defined buffer YV12.
++    stream->usage |= GRALLOC_USAGE_SW_WRITE_OFTEN | GRALLOC_USAGE_HW_CAMERA_WRITE;
++    if (stream->format == HAL_PIXEL_FORMAT_BLOB) {
++      stream->data_space = HAL_DATASPACE_V0_JFIF;
+     }
+-
+-    // Doesn't matter what was requested, we always use dataspace V0_JFIF.
+-    // Note: according to camera3.h, this isn't allowed, but the camera
+-    // framework team claims it's underdocumented; the implementation lets the
+-    // HAL overwrite it. If this is changed, change the validation above.
+-    stream->data_space = HAL_DATASPACE_V0_JFIF;
+   }
+ 
+   return 0;
+diff --git a/modules/camera/3_4/v4l2_camera.h b/modules/camera/3_4/v4l2_camera.h
+index 1db8d40..aa8c008 100644
+--- a/modules/camera/3_4/v4l2_camera.h
++++ b/modules/camera/3_4/v4l2_camera.h
+@@ -23,6 +23,7 @@
+ #include <condition_variable>
+ #include <map>
+ #include <queue>
++#include <set>
+ #include <string>
+ 
+ #include <camera/CameraMetadata.h>
+@@ -32,6 +33,7 @@
+ #include "camera.h"
+ #include "common.h"
+ #include "metadata/metadata.h"
++#include "slate_frame_writer.h"
+ #include "v4l2_wrapper.h"
+ 
+ namespace v4l2_camera_hal {
+@@ -51,7 +53,8 @@ class V4L2Camera : public default_camera_hal::Camera {
+   // Use NewV4L2Camera instead.
+   V4L2Camera(int id,
+              std::shared_ptr<V4L2Wrapper> v4l2_wrapper,
+-             std::unique_ptr<Metadata> metadata);
++             std::unique_ptr<Metadata> metadata,
++             std::unique_ptr<FrameWriter> writer);
+ 
+   // default_camera_hal::Camera virtual methods.
+   // Connect to the device: open dev nodes, etc.
+@@ -85,11 +88,9 @@ class V4L2Camera : public default_camera_hal::Camera {
+   // Blocks until a request is available.
+   std::shared_ptr<default_camera_hal::CaptureRequest> dequeueRequest();
+ 
+-  // Thread functions. Return true to loop, false to exit.
+-  // Pass buffers for enqueued requests to the device.
+-  bool enqueueRequestBuffers();
+-  // Retreive buffers from the device.
+-  bool dequeueRequestBuffers();
++  // Thread function. Return true to loop, false to exit.
++  // Slate: fills a request's buffers, all of them, from the newest frame.
++  bool captureRequest();
+ 
+   // V4L2 helper.
+   std::shared_ptr<V4L2Wrapper> device_;
+@@ -98,15 +99,16 @@ class V4L2Camera : public default_camera_hal::Camera {
+   std::mutex request_queue_lock_;
+   std::queue<std::shared_ptr<default_camera_hal::CaptureRequest>>
+       request_queue_;
+-  std::mutex in_flight_lock_;
+-  // Maps buffer index : request.
+-  std::map<uint32_t, std::shared_ptr<default_camera_hal::CaptureRequest>>
+-      in_flight_;
++  // Held while a frame is captured and converted, and while the device is
++  // reconfigured, flushed or closed: those unmap the frames.
++  std::mutex capture_lock_;
++  std::unique_ptr<FrameWriter> writer_;
++  // The sensor's modes, and the one the streams are cut from.
++  std::set<std::array<int32_t, 2>> modes_;
++  std::array<int32_t, 2> capture_size_;
+   // Threads require holding an Android strong pointer.
+-  android::sp<android::Thread> buffer_enqueuer_;
+-  android::sp<android::Thread> buffer_dequeuer_;
++  android::sp<android::Thread> capture_thread_;
+   std::condition_variable requests_available_;
+-  std::condition_variable buffers_in_flight_;
+ 
+   int32_t max_input_streams_;
+   std::array<int, 3> max_output_streams_;  // {raw, non-stalling, stalling}.
+diff --git a/modules/camera/3_4/v4l2_camera_hal.cpp b/modules/camera/3_4/v4l2_camera_hal.cpp
+index bfc8712..170ba56 100644
+--- a/modules/camera/3_4/v4l2_camera_hal.cpp
++++ b/modules/camera/3_4/v4l2_camera_hal.cpp
+@@ -71,6 +71,9 @@ V4L2CameraHAL::V4L2CameraHAL() : mCameras(), mCallbacks(NULL) {
+       }
+     }
+   }
++  closedir(dir);
++  // Slate: in order, so the IDs stay the same from boot to boot.
++  std::sort(nodes.begin(), nodes.end());
+   // Test each for V4L2 support and uniqueness.
+   std::unordered_set<std::string> buses;
+   std::string bus;
+@@ -88,11 +91,16 @@ V4L2CameraHAL::V4L2CameraHAL() : mCameras(), mCallbacks(NULL) {
+     if (TEMP_FAILURE_RETRY(ioctl(fd, VIDIOC_QUERYCAP, &cap)) != 0) {
+       HAL_LOGE(
+           "VIDIOC_QUERYCAP on %s fail: %s.", node.c_str(), strerror(errno));
+-    } else if (!(cap.capabilities & V4L2_CAP_VIDEO_CAPTURE)) {
++    } else if (!(((cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps
++                                                            : cap.capabilities) &
++                 V4L2_CAP_VIDEO_CAPTURE)) {
+       HAL_LOGE("%s is not a V4L2 video capture device.", node.c_str());
+     } else {
+-      // If the node is unique, add a camera for it.
++      // If the node is unique, add a camera for it.  Slate: one bus (the
++      // iPad's ISP) has two cameras, a node each; the node's own caps
++      // (device_caps) leave out the nodes that do not capture.
+       bus = reinterpret_cast<char*>(cap.bus_info);
++      if (cap.capabilities & V4L2_CAP_DEVICE_CAPS) bus = node;
+       if (buses.insert(bus).second) {
+         HAL_LOGV("Found unique bus at %s.", node.c_str());
+         std::unique_ptr<V4L2Camera> cam(V4L2Camera::NewV4L2Camera(id++, node));
+diff --git a/modules/camera/3_4/v4l2_gralloc.h b/modules/camera/3_4/v4l2_gralloc.h
+index 82129e3..afd3341 100644
+--- a/modules/camera/3_4/v4l2_gralloc.h
++++ b/modules/camera/3_4/v4l2_gralloc.h
+@@ -28,7 +28,7 @@
+ namespace v4l2_camera_hal {
+ 
+ // Generously allow up to 6MB (the largest JPEG on the RPi camera is about 5MB).
+-static constexpr size_t V4L2_MAX_JPEG_SIZE = 6000000;
++static constexpr size_t V4L2_MAX_JPEG_SIZE = 3000000;  // Slate: 1280 x 800 at q100 is under 1.5 MB
+ 
+ // V4L2Gralloc is a wrapper around relevant parts of a gralloc module,
+ // with some assistive transformations.
+diff --git a/modules/camera/3_4/v4l2_metadata_factory.cpp b/modules/camera/3_4/v4l2_metadata_factory.cpp
+index 67556d9..42f3192 100644
+--- a/modules/camera/3_4/v4l2_metadata_factory.cpp
++++ b/modules/camera/3_4/v4l2_metadata_factory.cpp
+@@ -17,6 +17,12 @@
+ #include "v4l2_metadata_factory.h"
+ 
+ #include <camera/CameraMetadata.h>
++#include <cutils/properties.h>
++#include <linux/videodev2.h>
++
++#ifndef V4L2_CID_CAMERA_ORIENTATION  // Linux 5.8; these headers are older
++#define V4L2_CID_CAMERA_ORIENTATION (V4L2_CID_CAMERA_CLASS_BASE + 34)
++#endif
+ 
+ #include "common.h"
+ #include "format_metadata_factory.h"
+@@ -327,10 +333,16 @@ int GetV4L2Metadata(std::shared_ptr<V4L2Wrapper> device,
+       NoEffectMenuControl<float>(ANDROID_LENS_APERTURE,
+                                  ANDROID_LENS_INFO_AVAILABLE_APERTURES,
+                                  {2.0}));  // RPi camera v2 is f/2.0.
+-  // Always assume external-facing.
++  // Slate: the driver says which way the camera faces
++  // (V4L2_CID_CAMERA_ORIENTATION: 0 front, 1 back, 2 external).  Android 8.1
++  // has no EXTERNAL for a HAL3 device's LEGACY level, so unknown is back.
++  int32_t v4l2_facing = 1;
++  device->GetControl(V4L2_CID_CAMERA_ORIENTATION, &v4l2_facing);
++  const bool front = v4l2_facing == 0;
+   components.insert(
+       std::unique_ptr<PartialMetadataInterface>(new Property<uint8_t>(
+-          ANDROID_LENS_FACING, ANDROID_LENS_FACING_EXTERNAL)));
++          ANDROID_LENS_FACING,
++          front ? ANDROID_LENS_FACING_FRONT : ANDROID_LENS_FACING_BACK)));
+   components.insert(
+       NoEffectMenuControl<float>(ANDROID_LENS_FOCAL_LENGTH,
+                                  ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS,
+@@ -443,7 +455,7 @@ int GetV4L2Metadata(std::shared_ptr<V4L2Wrapper> device,
+   components.insert(std::unique_ptr<PartialMetadataInterface>(
+       new Property<std::array<int32_t, 3>>(
+           ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS,
+-          {{/* Raw */ 0, /* Non-stalling */ 2, /* Stalling */ 1}})));
++          {{/* Raw */ 0, /* Non-stalling */ 3, /* Stalling */ 1}})));
+   // Reprocessing not supported.
+   components.insert(std::unique_ptr<PartialMetadataInterface>(
+       new Property<int32_t>(ANDROID_REQUEST_MAX_NUM_INPUT_STREAMS, 0)));
+@@ -475,8 +487,22 @@ int GetV4L2Metadata(std::shared_ptr<V4L2Wrapper> device,
+   components.insert(std::unique_ptr<PartialMetadataInterface>(
+       new Property<uint8_t>(ANDROID_SCALER_CROPPING_TYPE,
+                             ANDROID_SCALER_CROPPING_TYPE_FREEFORM)));
+-  // Spoof pixel array size for now, eventually get from CROPCAP.
+-  std::array<int32_t, 2> pixel_array_size = {{640, 480}};
++  // Slate: the largest mode the sensor streams (every stream is cut from
++  // one of its modes).
++  std::array<int32_t, 2> pixel_array_size = {{0, 0}};
++  {
++    std::set<std::array<int32_t, 2>> sizes;
++    if (!device->GetFormatFrameSizes(V4L2_PIX_FMT_YUYV, &sizes)) {
++      for (const auto& s : sizes) {
++        if (s[0] * s[1] > pixel_array_size[0] * pixel_array_size[1]) {
++          pixel_array_size = s;
++        }
++      }
++    }
++    if (!pixel_array_size[0]) {
++      pixel_array_size = {{640, 480}};
++    }
++  }
+   components.insert(std::unique_ptr<PartialMetadataInterface>(
+       new Property<std::array<int32_t, 2>>(ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE,
+                                            pixel_array_size)));
+@@ -508,9 +534,14 @@ int GetV4L2Metadata(std::shared_ptr<V4L2Wrapper> device,
+   // No way to actually get shutter skew from V4L2.
+   components.insert(
+       FixedState<int64_t>(ANDROID_SENSOR_ROLLING_SHUTTER_SKEW, 0));
+-  // No way to actually get orientation from V4L2.
++  // No way to actually get orientation from V4L2: Slate sets it per device
++  // (ro.slate.camera.orientation.front / .back, degrees clockwise).
+   components.insert(std::unique_ptr<PartialMetadataInterface>(
+-      new Property<int32_t>(ANDROID_SENSOR_ORIENTATION, 0)));
++      new Property<int32_t>(
++          ANDROID_SENSOR_ORIENTATION,
++          (property_get_int32(front ? "ro.slate.camera.orientation.front"
++                                    : "ro.slate.camera.orientation.back",
++                              0) / 90 % 4) * 90)));
+   // TODO(b/31023611): Sensor frame duration. Range should
+   // be dependent on the stream configuration being used.
+   // No test patterns supported.
+@@ -542,8 +573,9 @@ int GetV4L2Metadata(std::shared_ptr<V4L2Wrapper> device,
+   // The V4L2Metadata pretends to at least meet the
+   // "LIMITED" and "BACKWARD_COMPATIBLE" functionality requirements.
+   components.insert(std::unique_ptr<PartialMetadataInterface>(
++      // Slate: settings are not per frame, so LEGACY is what this is.
+       new Property<uint8_t>(ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL,
+-                            ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED)));
++                            ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY)));
+   components.insert(std::unique_ptr<PartialMetadataInterface>(
+       new Property<std::vector<uint8_t>>(
+           ANDROID_REQUEST_AVAILABLE_CAPABILITIES,
+diff --git a/modules/camera/3_4/v4l2_wrapper.cpp b/modules/camera/3_4/v4l2_wrapper.cpp
+index 3fafffd..9d2cd69 100644
+--- a/modules/camera/3_4/v4l2_wrapper.cpp
++++ b/modules/camera/3_4/v4l2_wrapper.cpp
+@@ -24,6 +24,8 @@
+ 
+ #include <fcntl.h>
+ #include <linux/videodev2.h>
++#include <poll.h>
++#include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ 
+@@ -106,9 +108,11 @@ void V4L2Wrapper::Disconnect() {
+     return;
+   }
+ 
++  UnmapBuffers();
+   device_fd_.reset(-1);  // Includes close().
+   format_.reset();
+   buffers_.clear();
++  streaming_ = false;
+   // Closing the device releases all queued buffers back to the user.
+   gralloc_->unlockAllBuffers();
+ }
+@@ -132,11 +136,26 @@ int V4L2Wrapper::StreamOn() {
+     return -EINVAL;
+   }
+ 
++  if (streaming_) {
++    return 0;
++  }
++
++  // Every buffer the HAL does not hold goes to the device first.
++  {
++    std::lock_guard<std::mutex> guard(buffer_queue_lock_);
++    for (uint32_t i = 0; i < buffers_.size(); ++i) {
++      if (!buffers_[i] && QueueBufferLocked(i)) {
++        return -ENODEV;
++      }
++    }
++  }
++
+   int32_t type = format_->type();
+   if (IoctlLocked(VIDIOC_STREAMON, &type) < 0) {
+     HAL_LOGE("STREAMON fails: %s", strerror(errno));
+     return -ENODEV;
+   }
++  streaming_ = true;
+ 
+   HAL_LOGV("Stream turned on.");
+   return 0;
+@@ -151,20 +170,18 @@ int V4L2Wrapper::StreamOff() {
+ 
+   int32_t type = format_->type();
+   int res = IoctlLocked(VIDIOC_STREAMOFF, &type);
++  streaming_ = false;
+   // Calling STREAMOFF releases all queued buffers back to the user.
+-  int gralloc_res = gralloc_->unlockAllBuffers();
+-  // No buffers in flight.
+-  for (size_t i = 0; i < buffers_.size(); ++i) {
+-    buffers_[i] = false;
++  {
++    std::lock_guard<std::mutex> guard(buffer_queue_lock_);
++    for (size_t i = 0; i < buffers_.size(); ++i) {
++      buffers_[i] = false;
++    }
+   }
+   if (res < 0) {
+     HAL_LOGE("STREAMOFF fails: %s", strerror(errno));
+     return -ENODEV;
+   }
+-  if (gralloc_res < 0) {
+-    HAL_LOGE("Failed to unlock all buffers after turning stream off.");
+-    return gralloc_res;
+-  }
+ 
+   HAL_LOGV("Stream turned off.");
+   return 0;
+@@ -481,8 +498,9 @@ int V4L2Wrapper::SetFormat(const StreamFormat& desired_format,
+   // Keep track of our new format.
+   format_.reset(new StreamFormat(new_format));
+ 
+-  // Format changed, request new buffers.
+-  int res = RequestBuffers(1);
++  // Format changed, request new buffers: one with the HAL while it converts,
++  // the rest with the device.
++  int res = RequestBuffers(4);
+   if (res) {
+     HAL_LOGE("Requesting buffers for new format failed.");
+     return res;
+@@ -492,137 +510,125 @@ int V4L2Wrapper::SetFormat(const StreamFormat& desired_format,
+ }
+ 
+ int V4L2Wrapper::RequestBuffers(uint32_t num_requested) {
++  UnmapBuffers();
++
+   v4l2_requestbuffers req_buffers;
+   memset(&req_buffers, 0, sizeof(req_buffers));
+   req_buffers.type = format_->type();
+-  req_buffers.memory = V4L2_MEMORY_USERPTR;
++  req_buffers.memory = V4L2_MEMORY_MMAP;
+   req_buffers.count = num_requested;
+ 
+-  int res = IoctlLocked(VIDIOC_REQBUFS, &req_buffers);
+   // Calling REQBUFS releases all queued buffers back to the user.
+-  int gralloc_res = gralloc_->unlockAllBuffers();
+-  if (res < 0) {
++  if (IoctlLocked(VIDIOC_REQBUFS, &req_buffers) < 0) {
+     HAL_LOGE("REQBUFS failed: %s", strerror(errno));
+     return -ENODEV;
+   }
+-  if (gralloc_res < 0) {
+-    HAL_LOGE("Failed to unlock all buffers when setting up new buffers.");
+-    return gralloc_res;
+-  }
+ 
+   // V4L2 will set req_buffers.count to a number of buffers it can handle.
+   if (num_requested > 0 && req_buffers.count < 1) {
+     HAL_LOGE("REQBUFS claims it can't handle any buffers.");
+     return -ENODEV;
+   }
+-  buffers_.resize(req_buffers.count, false);
+ 
++  for (uint32_t i = 0; i < req_buffers.count; ++i) {
++    v4l2_buffer buffer;
++    memset(&buffer, 0, sizeof(buffer));
++    buffer.type = format_->type();
++    buffer.memory = V4L2_MEMORY_MMAP;
++    buffer.index = i;
++    if (IoctlLocked(VIDIOC_QUERYBUF, &buffer) < 0) {
++      HAL_LOGE("QUERYBUF fails: %s", strerror(errno));
++      UnmapBuffers();
++      return -ENODEV;
++    }
++    void* addr = mmap(nullptr, buffer.length, PROT_READ, MAP_SHARED,
++                      device_fd_.get(), buffer.m.offset);
++    if (addr == MAP_FAILED) {
++      HAL_LOGE("mmap of buffer %u fails: %s", i, strerror(errno));
++      UnmapBuffers();
++      return -ENODEV;
++    }
++    mapped_.emplace_back(addr, buffer.length);
++  }
++
++  std::lock_guard<std::mutex> guard(buffer_queue_lock_);
++  buffers_.assign(req_buffers.count, false);
+   return 0;
+ }
+ 
+-int V4L2Wrapper::EnqueueBuffer(const camera3_stream_buffer_t* camera_buffer,
+-                               uint32_t* enqueued_index) {
+-  if (!format_) {
+-    HAL_LOGE("Stream format must be set before enqueuing buffers.");
+-    return -ENODEV;
+-  }
+-
+-  // Find a free buffer index. Could use some sort of persistent hinting
+-  // here to improve expected efficiency, but buffers_.size() is expected
+-  // to be low enough (<10 experimentally) that it's not worth it.
+-  int index = -1;
+-  {
+-    std::lock_guard<std::mutex> guard(buffer_queue_lock_);
+-    for (int i = 0; i < buffers_.size(); ++i) {
+-      if (!buffers_[i]) {
+-        index = i;
+-        break;
+-      }
+-    }
++void V4L2Wrapper::UnmapBuffers() {
++  for (auto& m : mapped_) {
++    munmap(m.first, m.second);
+   }
+-  if (index < 0) {
+-    // Note: The HAL should be tracking the number of buffers in flight
+-    // for each stream, and should never overflow the device.
+-    HAL_LOGE("Cannot enqueue buffer: stream is already full.");
+-    return -ENODEV;
+-  }
+-
+-  // Set up a v4l2 buffer struct.
+-  v4l2_buffer device_buffer;
+-  memset(&device_buffer, 0, sizeof(device_buffer));
+-  device_buffer.type = format_->type();
+-  device_buffer.index = index;
++  mapped_.clear();
++}
+ 
+-  // Use QUERYBUF to ensure our buffer/device is in good shape,
+-  // and fill out remaining fields.
+-  if (IoctlLocked(VIDIOC_QUERYBUF, &device_buffer) < 0) {
+-    HAL_LOGE("QUERYBUF fails: %s", strerror(errno));
++// buffer_queue_lock_ held.
++int V4L2Wrapper::QueueBufferLocked(uint32_t index) {
++  v4l2_buffer buffer;
++  memset(&buffer, 0, sizeof(buffer));
++  buffer.type = format_->type();
++  buffer.memory = V4L2_MEMORY_MMAP;
++  buffer.index = index;
++  if (IoctlLocked(VIDIOC_QBUF, &buffer) < 0) {
++    HAL_LOGE("QBUF of buffer %u fails: %s", index, strerror(errno));
+     return -ENODEV;
+   }
++  buffers_[index] = true;
++  return 0;
++}
+ 
+-  // Lock the buffer for writing (fills in the user pointer field).
+-  int res =
+-      gralloc_->lock(camera_buffer, format_->bytes_per_line(), &device_buffer);
+-  if (res) {
+-    HAL_LOGE("Gralloc failed to lock buffer.");
+-    return res;
+-  }
+-  if (IoctlLocked(VIDIOC_QBUF, &device_buffer) < 0) {
+-    HAL_LOGE("QBUF fails: %s", strerror(errno));
+-    gralloc_->unlock(&device_buffer);
++int V4L2Wrapper::RequeueBuffer(uint32_t index) {
++  if (!format_) {
+     return -ENODEV;
+   }
+-
+-  // Mark the buffer as in flight.
+   std::lock_guard<std::mutex> guard(buffer_queue_lock_);
+-  buffers_[index] = true;
+-
+-  if (enqueued_index) {
+-    *enqueued_index = index;
++  if (index >= buffers_.size() || buffers_[index]) {
++    return -EINVAL;
+   }
+-  return 0;
++  // Off: StreamOn queues it.
++  if (!streaming_) {
++    return 0;
++  }
++  return QueueBufferLocked(index);
+ }
+ 
+-int V4L2Wrapper::DequeueBuffer(uint32_t* dequeued_index) {
+-  if (!format_) {
+-    HAL_LOGV(
+-        "Format not set, so stream can't be on, "
+-        "so no buffers available for dequeueing");
++int V4L2Wrapper::DequeueBuffer(uint32_t* dequeued_index,
++                               const uint8_t** data,
++                               uint32_t* bytes_used,
++                               int timeout_ms) {
++  if (!format_ || !streaming_) {
+     return -EAGAIN;
+   }
+ 
++  pollfd pfd = {device_fd_.get(), POLLIN, 0};
++  int ready = TEMP_FAILURE_RETRY(poll(&pfd, 1, timeout_ms));
++  if (ready <= 0) {
++    return ready == 0 ? -ETIMEDOUT : -errno;
++  }
++
+   v4l2_buffer buffer;
+   memset(&buffer, 0, sizeof(buffer));
+   buffer.type = format_->type();
+-  buffer.memory = V4L2_MEMORY_USERPTR;
+-  int res = IoctlLocked(VIDIOC_DQBUF, &buffer);
+-  if (res) {
++  buffer.memory = V4L2_MEMORY_MMAP;
++  if (IoctlLocked(VIDIOC_DQBUF, &buffer) < 0) {
+     if (errno == EAGAIN) {
+-      // Expected failure.
+       return -EAGAIN;
+-    } else {
+-      // Unexpected failure.
+-      HAL_LOGE("DQBUF fails: %s", strerror(errno));
+-      return -ENODEV;
+     }
++    HAL_LOGE("DQBUF fails: %s", strerror(errno));
++    return -ENODEV;
+   }
+ 
+-  // Mark the buffer as no longer in flight.
+   {
+     std::lock_guard<std::mutex> guard(buffer_queue_lock_);
+     buffers_[buffer.index] = false;
+   }
+-
+-  // Now that we're done painting the buffer, we can unlock it.
+-  res = gralloc_->unlock(&buffer);
+-  if (res) {
+-    HAL_LOGE("Gralloc failed to unlock buffer after dequeueing.");
+-    return res;
+-  }
+-
+-  if (dequeued_index) {
+-    *dequeued_index = buffer.index;
++  if (buffer.index >= mapped_.size()) {
++    return -ENODEV;
+   }
++  *dequeued_index = buffer.index;
++  *data = static_cast<const uint8_t*>(mapped_[buffer.index].first);
++  *bytes_used = buffer.bytesused;
+   return 0;
+ }
+ 
+diff --git a/modules/camera/3_4/v4l2_wrapper.h b/modules/camera/3_4/v4l2_wrapper.h
+index c3ad272..d0e2536 100644
+--- a/modules/camera/3_4/v4l2_wrapper.h
++++ b/modules/camera/3_4/v4l2_wrapper.h
+@@ -76,10 +76,15 @@ class V4L2Wrapper {
+       std::array<int64_t, 2>* duration_range);
+   virtual int SetFormat(const StreamFormat& desired_format,
+                         uint32_t* result_max_buffers);
+-  // Manage buffers.
+-  virtual int EnqueueBuffer(const camera3_stream_buffer_t* camera_buffer,
+-                            uint32_t* enqueued_index = nullptr);
+-  virtual int DequeueBuffer(uint32_t* dequeued_index = nullptr);
++  // Manage buffers.  The device's own (MMAP) buffers stay queued while the
++  // stream is on; the HAL converts each frame into the framework's buffers.
++  // A dequeued frame is the caller's until RequeueBuffer.
++  virtual int DequeueBuffer(uint32_t* dequeued_index,
++                            const uint8_t** data,
++                            uint32_t* bytes_used,
++                            int timeout_ms);
++  virtual int RequeueBuffer(uint32_t index);
++  const StreamFormat* format() const { return format_.get(); }
+ 
+  private:
+   // Constructor is private to allow failing on bad input.
+@@ -94,8 +99,10 @@ class V4L2Wrapper {
+   // Perform an ioctl call in a thread-safe fashion.
+   template <typename T>
+   int IoctlLocked(int request, T data);
+-  // Request/release userspace buffer mode via VIDIOC_REQBUFS.
++  // Request (and map) or release the device's buffers via VIDIOC_REQBUFS.
+   int RequestBuffers(uint32_t num_buffers);
++  void UnmapBuffers();
++  int QueueBufferLocked(uint32_t index);
+ 
+   inline bool connected() { return device_fd_.get() >= 0; }
+ 
+@@ -113,6 +120,9 @@ class V4L2Wrapper {
+   // |buffers_.size()| will always be the maximum number of buffers this device
+   // can handle in its current format.
+   std::vector<bool> buffers_;
++  // The buffers' mappings, by index.
++  std::vector<std::pair<void*, size_t>> mapped_;
++  bool streaming_ = false;
+   // Lock protecting use of the buffer tracker.
+   std::mutex buffer_queue_lock_;
+   // Lock protecting use of the device.
+diff --git a/modules/camera/3_4/v4l2_wrapper_mock.h b/modules/camera/3_4/v4l2_wrapper_mock.h
+index d423cc5..8863bb2 100644
+--- a/modules/camera/3_4/v4l2_wrapper_mock.h
++++ b/modules/camera/3_4/v4l2_wrapper_mock.h
+@@ -47,10 +47,12 @@ class V4L2WrapperMock : public V4L2Wrapper {
+                    uint32_t width,
+                    uint32_t height,
+                    uint32_t* result_max_buffers));
+-  MOCK_METHOD2(EnqueueBuffer,
+-               int(const camera3_stream_buffer_t* camera_buffer,
+-                   uint32_t* enqueued_index));
+-  MOCK_METHOD1(DequeueBuffer, int(uint32_t* dequeued_index));
++  MOCK_METHOD4(DequeueBuffer,
++               int(uint32_t* dequeued_index,
++                   const uint8_t** data,
++                   uint32_t* bytes_used,
++                   int timeout_ms));
++  MOCK_METHOD1(RequeueBuffer, int(uint32_t index));
+ };
+ 
+ }  // namespace v4l2_camera_hal
+diff --git a/modules/camera/3_4/slate_frame_writer.cpp b/modules/camera/3_4/slate_frame_writer.cpp
+new file mode 100644
+--- /dev/null
++++ b/modules/camera/3_4/slate_frame_writer.cpp
+@@ -0,0 +1,325 @@
++/*
++ * Copyright (C) 2026 Slate OS
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "slate_frame_writer.h"
++
++#include <setjmp.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <system/graphics.h>
++
++extern "C" {
++#include "jpeglib.h"
++}
++#include "libyuv/convert.h"
++#include "libyuv/convert_argb.h"
++#include "libyuv/convert_from.h"
++#include "libyuv/planar_functions.h"
++#include "libyuv/scale.h"
++
++#include "common.h"
++#include "v4l2_gralloc.h"
++
++namespace v4l2_camera_hal {
++
++namespace {
++
++uint32_t Align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
++
++// The part of the frame with the stream's aspect ratio, centred.
++YuyvFrame Crop(const YuyvFrame& f, uint32_t width, uint32_t height) {
++  uint32_t cw = f.width, ch = f.height;
++  if (uint64_t(f.width) * height > uint64_t(width) * f.height) {
++    cw = (uint64_t(f.height) * width / height) & ~1u;
++  } else {
++    ch = uint64_t(f.width) * height / width;
++  }
++  uint32_t x = ((f.width - cw) / 2) & ~1u;
++  uint32_t y = (f.height - ch) / 2;
++  return {f.data + y * f.stride + x * 2, cw, ch, f.stride};
++}
++
++// Full range (the ISP's, and JPEG's) to BT.601's 16-235 / 16-240.
++struct RangeTables {
++  uint8_t luma[256];
++  uint8_t chroma[256];
++  RangeTables() {
++    for (int i = 0; i < 256; ++i) {
++      luma[i] = 16 + (i * 219 + 127) / 255;
++      int c = (i - 128) * 224;
++      chroma[i] = 128 + (c >= 0 ? (c + 127) / 255 : -((-c + 127) / 255));
++    }
++  }
++};
++
++void MapPlane(uint8_t* p, uint32_t stride, uint32_t w, uint32_t h,
++              const uint8_t* table) {
++  for (uint32_t r = 0; r < h; ++r, p += stride) {
++    for (uint32_t c = 0; c < w; ++c) {
++      p[c] = table[p[c]];
++    }
++  }
++}
++
++struct JpegError {
++  jpeg_error_mgr mgr;
++  jmp_buf jump;
++};
++
++void JpegErrorExit(j_common_ptr cinfo) {
++  char msg[JMSG_LENGTH_MAX];
++  (*cinfo->err->format_message)(cinfo, msg);
++  HAL_LOGE("JPEG encoder: %s", msg);
++  longjmp(reinterpret_cast<JpegError*>(cinfo->err)->jump, 1);
++}
++
++}  // namespace
++
++FrameWriter* FrameWriter::NewFrameWriter() {
++  const hw_module_t* module = nullptr;
++  if (hw_get_module(GRALLOC_HARDWARE_MODULE_ID, &module) || !module) {
++    HAL_LOGE("No gralloc module.");
++    return nullptr;
++  }
++  return new FrameWriter(reinterpret_cast<const gralloc_module_t*>(module));
++}
++
++int FrameWriter::Write(const YuyvFrame& frame,
++                       const camera3_stream_buffer_t* buffer,
++                       int jpeg_quality) {
++  const camera3_stream_t* stream = buffer->stream;
++  buffer_handle_t handle = *buffer->buffer;
++  switch (stream->format) {
++    case HAL_PIXEL_FORMAT_BLOB:
++      return WriteJpeg(frame, stream, handle, jpeg_quality);
++    case HAL_PIXEL_FORMAT_RGBA_8888:
++    case HAL_PIXEL_FORMAT_RGBX_8888:
++      return WriteRgba(frame, stream, handle);
++    case HAL_PIXEL_FORMAT_YCbCr_420_888:
++    case HAL_PIXEL_FORMAT_YV12:
++    case HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED:
++      return WriteYcbcr(frame, stream, handle);
++    default:
++      HAL_LOGE("Unsupported stream format %d.", stream->format);
++      return -EINVAL;
++  }
++}
++
++void FrameWriter::ToI420(const YuyvFrame& frame, uint32_t width,
++                         uint32_t height) {
++  YuyvFrame src = Crop(frame, width, height);
++  i420_.resize(width * height * 3 / 2);
++  uint8_t* y = i420_.data();
++  uint8_t* u = y + width * height;
++  uint8_t* v = u + (width / 2) * (height / 2);
++  if (src.width == width && src.height == height) {
++    libyuv::YUY2ToI420(src.data, src.stride, y, width, u, width / 2, v,
++                       width / 2, width, height);
++    return;
++  }
++  uint32_t cw = src.width, ch = src.height;
++  i420_full_.resize(cw * ch * 3 / 2);
++  uint8_t* fy = i420_full_.data();
++  uint8_t* fu = fy + cw * ch;
++  uint8_t* fv = fu + (cw / 2) * (ch / 2);
++  libyuv::YUY2ToI420(src.data, src.stride, fy, cw, fu, cw / 2, fv, cw / 2, cw,
++                     ch);
++  libyuv::I420Scale(fy, cw, fu, cw / 2, fv, cw / 2, cw, ch, y, width, u,
++                    width / 2, v, width / 2, width, height,
++                    libyuv::kFilterBilinear);
++}
++
++int FrameWriter::WriteYcbcr(const YuyvFrame& frame,
++                            const camera3_stream_t* stream,
++                            buffer_handle_t handle) {
++  if (!gralloc_->lock_ycbcr) {
++    HAL_LOGE("gralloc cannot lock YCbCr buffers.");
++    return -ENODEV;
++  }
++  uint32_t w = stream->width, h = stream->height;
++  android_ycbcr out;
++  int res = gralloc_->lock_ycbcr(gralloc_, handle, GRALLOC_USAGE_SW_WRITE_OFTEN,
++                                 0, 0, w, h, &out);
++  if (res) {
++    HAL_LOGE("Failed to lock YCbCr buffer: %d", res);
++    return res;
++  }
++
++  ToI420(frame, w, h);
++  static const RangeTables tables;
++  uint8_t* y = i420_.data();
++  uint8_t* u = y + w * h;
++  uint8_t* v = u + (w / 2) * (h / 2);
++  MapPlane(y, w, w, h, tables.luma);
++  MapPlane(u, w / 2, w / 2, h / 2, tables.chroma);
++  MapPlane(v, w / 2, w / 2, h / 2, tables.chroma);
++
++  uint8_t* oy = static_cast<uint8_t*>(out.y);
++  uint8_t* ocb = static_cast<uint8_t*>(out.cb);
++  uint8_t* ocr = static_cast<uint8_t*>(out.cr);
++  if (out.chroma_step == 1) {
++    libyuv::I420Copy(y, w, u, w / 2, v, w / 2, oy, out.ystride, ocb,
++                     out.cstride, ocr, out.cstride, w, h);
++  } else if (ocr == ocb + 1) {
++    libyuv::I420ToNV12(y, w, u, w / 2, v, w / 2, oy, out.ystride, ocb,
++                       out.cstride, w, h);
++  } else {
++    libyuv::I420ToNV21(y, w, u, w / 2, v, w / 2, oy, out.ystride, ocr,
++                       out.cstride, w, h);
++  }
++  return gralloc_->unlock(gralloc_, handle);
++}
++
++int FrameWriter::WriteRgba(const YuyvFrame& frame,
++                           const camera3_stream_t* stream,
++                           buffer_handle_t handle) {
++  uint32_t w = stream->width, h = stream->height;
++  void* data = nullptr;
++  int res = gralloc_->lock(gralloc_, handle, GRALLOC_USAGE_SW_WRITE_OFTEN, 0, 0,
++                           w, h, &data);
++  if (res || !data) {
++    HAL_LOGE("Failed to lock RGBA buffer: %d", res);
++    return res ? res : -ENODEV;
++  }
++  ToI420(frame, w, h);
++  uint8_t* y = i420_.data();
++  uint8_t* u = y + w * h;
++  uint8_t* v = u + (w / 2) * (h / 2);
++  // gralloc.default's RGBA lines are the width rounded up to 2 pixels;
++  // libyuv's "ABGR" is R, G, B, A in memory.  J420: full range.
++  libyuv::J420ToABGR(y, w, u, w / 2, v, w / 2, static_cast<uint8_t*>(data),
++                     Align(w, 2) * 4, w, h);
++  return gralloc_->unlock(gralloc_, handle);
++}
++
++int FrameWriter::WriteJpeg(const YuyvFrame& frame,
++                           const camera3_stream_t* stream,
++                           buffer_handle_t handle, int quality) {
++  const uint32_t w = stream->width, h = stream->height;
++  YuyvFrame src = Crop(frame, w, h);
++
++  // The frame as planar 4:2:2, at the JPEG's size: lines padded to the
++  // encoder's 16 (luma) and 8 (chroma) samples with the last one repeated.
++  const uint32_t ys = Align(w, 16), cs = ys / 2;
++  i422_scaled_.resize(ys * h * 2);
++  uint8_t* py = i422_scaled_.data();
++  uint8_t* pu = py + ys * h;
++  uint8_t* pv = pu + cs * h;
++  if (src.width == w && src.height == h) {
++    libyuv::YUY2ToI422(src.data, src.stride, py, ys, pu, cs, pv, cs, w, h);
++  } else {
++    const uint32_t cw = src.width, ch = src.height;
++    i422_.resize(cw * ch * 2);
++    uint8_t* fy = i422_.data();
++    uint8_t* fu = fy + cw * ch;
++    uint8_t* fv = fu + (cw / 2) * ch;
++    libyuv::YUY2ToI422(src.data, src.stride, fy, cw, fu, cw / 2, fv, cw / 2,
++                       cw, ch);
++    libyuv::ScalePlane(fy, cw, cw, ch, py, ys, w, h, libyuv::kFilterBilinear);
++    libyuv::ScalePlane(fu, cw / 2, cw / 2, ch, pu, cs, w / 2, h,
++                       libyuv::kFilterBilinear);
++    libyuv::ScalePlane(fv, cw / 2, cw / 2, ch, pv, cs, w / 2, h,
++                       libyuv::kFilterBilinear);
++  }
++  for (uint32_t r = 0; r < h; ++r) {
++    memset(py + r * ys + w, py[r * ys + w - 1], ys - w);
++    memset(pu + r * cs + w / 2, pu[r * cs + w / 2 - 1], cs - w / 2);
++    memset(pv + r * cs + w / 2, pv[r * cs + w / 2 - 1], cs - w / 2);
++  }
++
++  unsigned char* jpeg = nullptr;
++  unsigned long jpeg_size = 0;
++  jpeg_compress_struct cinfo;
++  JpegError err;
++  cinfo.err = jpeg_std_error(&err.mgr);
++  err.mgr.error_exit = JpegErrorExit;
++  if (setjmp(err.jump)) {
++    jpeg_destroy_compress(&cinfo);
++    free(jpeg);
++    return -EIO;
++  }
++  jpeg_create_compress(&cinfo);
++  jpeg_mem_dest(&cinfo, &jpeg, &jpeg_size);
++  cinfo.image_width = w;
++  cinfo.image_height = h;
++  cinfo.input_components = 3;
++  cinfo.in_color_space = JCS_YCbCr;
++  jpeg_set_defaults(&cinfo);
++  jpeg_set_colorspace(&cinfo, JCS_YCbCr);
++  jpeg_set_quality(&cinfo, quality, TRUE);
++  cinfo.raw_data_in = TRUE;
++  cinfo.dct_method = JDCT_ISLOW;
++  // 4:2:2, as the sensor's chroma comes: no vertical subsampling.
++  cinfo.comp_info[0].h_samp_factor = 2;
++  cinfo.comp_info[0].v_samp_factor = 1;
++  for (int c = 1; c < 3; ++c) {
++    cinfo.comp_info[c].h_samp_factor = 1;
++    cinfo.comp_info[c].v_samp_factor = 1;
++  }
++  jpeg_start_compress(&cinfo, TRUE);
++  JSAMPROW yrows[DCTSIZE], urows[DCTSIZE], vrows[DCTSIZE];
++  JSAMPARRAY planes[3] = {yrows, urows, vrows};
++  while (cinfo.next_scanline < h) {
++    for (int i = 0; i < DCTSIZE; ++i) {
++      uint32_t r = cinfo.next_scanline + i;
++      if (r >= h) r = h - 1;
++      yrows[i] = py + r * ys;
++      urows[i] = pu + r * cs;
++      vrows[i] = pv + r * cs;
++    }
++    jpeg_write_raw_data(&cinfo, planes, DCTSIZE);
++  }
++  jpeg_finish_compress(&cinfo);
++  jpeg_destroy_compress(&cinfo);
++
++  // The buffer's size, as Camera3Device::getJpegBufferSize makes it (the
++  // same float arithmetic): it scales ANDROID_JPEG_MAX_SIZE by the JPEG's
++  // share of the largest JPEG's pixels.
++  const ssize_t kMinJpegBufferSize = 256 * 1024 + sizeof(camera3_jpeg_blob);
++  const ssize_t max_buffer = V4L2_MAX_JPEG_SIZE;
++  ssize_t buffer_size = max_buffer;
++  if (max_jpeg_pixels_) {
++    float scale = ((float)(w * h)) / max_jpeg_pixels_;
++    buffer_size = scale * (max_buffer - kMinJpegBufferSize) + kMinJpegBufferSize;
++    if (buffer_size > max_buffer) buffer_size = max_buffer;
++  }
++  int res = 0;
++  void* data = nullptr;
++  const size_t capacity = buffer_size;
++  if (jpeg_size + sizeof(camera3_jpeg_blob) > capacity) {
++    HAL_LOGE("JPEG of %lu bytes does not fit in %zu.", jpeg_size, capacity);
++    res = -ENOSPC;
++  } else if ((res = gralloc_->lock(gralloc_, handle,
++                                   GRALLOC_USAGE_SW_WRITE_OFTEN, 0, 0,
++                                   capacity, 1, &data)) || !data) {
++    HAL_LOGE("Failed to lock JPEG buffer: %d", res);
++    res = res ? res : -ENODEV;
++  } else {
++    memcpy(data, jpeg, jpeg_size);
++    camera3_jpeg_blob blob;
++    blob.jpeg_blob_id = CAMERA3_JPEG_BLOB_ID;
++    blob.jpeg_size = jpeg_size;
++    memcpy(static_cast<uint8_t*>(data) + capacity - sizeof(blob), &blob,
++           sizeof(blob));
++    res = gralloc_->unlock(gralloc_, handle);
++  }
++  free(jpeg);
++  return res;
++}
++
++}  // namespace v4l2_camera_hal
+diff --git a/modules/camera/3_4/slate_frame_writer.h b/modules/camera/3_4/slate_frame_writer.h
+new file mode 100644
+--- /dev/null
++++ b/modules/camera/3_4/slate_frame_writer.h
+@@ -0,0 +1,74 @@
++/*
++ * Copyright (C) 2026 Slate OS
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef V4L2_CAMERA_HAL_SLATE_FRAME_WRITER_H_
++#define V4L2_CAMERA_HAL_SLATE_FRAME_WRITER_H_
++
++#include <stdint.h>
++#include <vector>
++
++#include <hardware/camera3.h>
++#include <hardware/gralloc.h>
++
++namespace v4l2_camera_hal {
++
++// One captured frame: packed YUYV (4:2:2), full range, as the ISP gives it.
++struct YuyvFrame {
++  const uint8_t* data;
++  uint32_t width;
++  uint32_t height;
++  uint32_t stride;  // bytes per line
++};
++
++// Writes a captured frame into one of the framework's buffers, whatever
++// its format: JPEG (4:2:2, full range, straight from the sensor's chroma),
++// 4:2:0 YUV and the preview's "implementation defined" YV12 (BT.601 limited
++// range, what the composer and the video encoder expect), or RGBA.  A
++// buffer of another aspect ratio gets the centre of the frame, not a
++// stretched one.
++class FrameWriter {
++ public:
++  static FrameWriter* NewFrameWriter();
++
++  int Write(const YuyvFrame& frame, const camera3_stream_buffer_t* buffer,
++            int jpeg_quality);
++  // The largest JPEG the camera makes (width x height): the framework sizes
++  // a JPEG's buffer from it, and the blob trailer goes at that buffer's end.
++  void SetMaxJpegPixels(uint32_t pixels) { max_jpeg_pixels_ = pixels; }
++
++ private:
++  explicit FrameWriter(const gralloc_module_t* gralloc) : gralloc_(gralloc) {}
++
++  int WriteJpeg(const YuyvFrame& frame, const camera3_stream_t* stream,
++                buffer_handle_t handle, int quality);
++  int WriteYcbcr(const YuyvFrame& frame, const camera3_stream_t* stream,
++                 buffer_handle_t handle);
++  int WriteRgba(const YuyvFrame& frame, const camera3_stream_t* stream,
++                buffer_handle_t handle);
++  // The frame as I420 at the stream's size (cropped, scaled), in i420_.
++  void ToI420(const YuyvFrame& frame, uint32_t width, uint32_t height);
++
++  const gralloc_module_t* gralloc_;
++  uint32_t max_jpeg_pixels_ = 0;
++  std::vector<uint8_t> i422_;
++  std::vector<uint8_t> i422_scaled_;
++  std::vector<uint8_t> i420_full_;
++  std::vector<uint8_t> i420_;
++};
++
++}  // namespace v4l2_camera_hal
++
++#endif  // V4L2_CAMERA_HAL_SLATE_FRAME_WRITER_H_
